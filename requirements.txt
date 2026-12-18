@@ -1,0 +1,21 @@
+
+# LangGraph and LangChain
+langgraph
+langchain
+langchain-google-genai
+
+# API
+fastapi
+uvicorn[standard]
+
+# Data validation and configuration
+pydantic
+pydantic-settings
+python-dotenv
+
+# HTTP requests
+httpx
+
+# Testing
+pytest
+pytest-asyncio
