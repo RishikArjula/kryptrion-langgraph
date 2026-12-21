@@ -1,189 +1,135 @@
-# KRYPTRION — Team Workflow and Task Tracking
+# KRYPTRION — Development Workflow
 
-## 1. Team Members
+## 1. Development Ownership
 
-| Member | GitHub responsibility |
-|---|---|
-| Sudhavaishnavi | Core architecture and Supervisor |
-| Bhavana | SOC Investigation and Threat Intelligence |
-| Rishik | Incident Response, testing and API integration |
+The entire KRYPTRION LangGraph AI Engine will be implemented and maintained by one designated developer.
 
-All members are responsible for reviewing their changes and keeping the project synchronized.
+That developer is responsible for:
 
-## 2. Task Ownership
+- Reviewing and following all project documentation.
+- Implementing the Supervisor and all five specialist agents.
+- Maintaining shared graph state and workflow routing.
+- Implementing tools, schemas, prompts, and services.
+- Writing and running tests.
+- Implementing FastAPI endpoints.
+- Maintaining security and authorization boundaries.
+- Keeping documentation synchronized with implementation.
+- Preparing the engine for KRYPTRION website integration.
 
-### Sudhavaishnavi
-- Supervisor implementation.
-- LangGraph workflow.
-- Shared graph state coordination.
-- Routing logic.
-- Core architecture consistency.
+Other team members are not assigned separate LangGraph implementation tasks.
 
-### Bhavana
-- SOC Investigation Agent.
-- Alert analysis.
-- Evidence processing.
-- MITRE ATT&CK mapping.
-- Threat Intelligence Agent.
-- Indicator enrichment.
+## 2. Implementation Order
 
-### Rishik
-- Incident Response Agent.
-- Response recommendations.
-- Task generation.
-- Approval requirements.
-- Integration testing.
-- FastAPI integration.
+Follow this development sequence:
 
-### Shared future tasks
-- Detection Engineering Agent — assign after core workflow completion.
-- Security Governance Agent — implement last.
-- Final website integration and testing — collaborative.
+1. Review project architecture and documentation.
+2. Configure environment variables and Gemini integration.
+3. Implement shared schemas and graph state.
+4. Implement the Supervisor.
+5. Implement the SOC Investigation Agent.
+6. Implement the Threat Intelligence Agent.
+7. Implement the Incident Response Agent.
+8. Integrate and test the initial LangGraph workflow.
+9. Implement FastAPI endpoints.
+10. Implement the Detection Engineering Agent.
+11. Implement the Security Governance Agent.
+12. Perform complete integration and security testing.
+13. Prepare for website integration.
 
-## 3. Before Starting Any Task
+Do not skip the initial testing stages to rush into the next agent.
 
-Every contributor must:
+## 3. Development Rules
 
-1. Pull the latest changes from the shared development branch.
-2. Check this document and `AI_CONTEXT.md`.
-3. Check the files they are responsible for.
-4. Confirm that nobody else is modifying the same files.
-5. Create a separate feature branch.
-6. Work only on the assigned task unless changes are coordinated.
+Before implementing a feature:
 
-## 4. Git Branch Naming
+1. Review `docs/AI_CONTEXT.md`.
+2. Review `docs/architecture.md`.
+3. Review `docs/agent-responsibilities.md`.
+4. Review the relevant schemas and existing modules.
+5. Check whether an existing file can be extended instead of creating another file.
 
-Use these branch naming conventions:
+Follow the existing architecture unless a documented change is necessary.
 
-- `feature/supervisor`
-- `feature/soc-investigation`
-- `feature/threat-intelligence`
-- `feature/incident-response`
-- `feature/api-integration`
-- `feature/detection-engineering`
-- `feature/security-governance`
-- `fix/description-of-fix`
+Avoid unnecessary dependencies and files.
 
-Never develop directly on `main`.
+## 4. Testing Requirements
 
-## 5. Before Commit
+The developer must test each agent immediately after implementation.
 
-Every contributor must:
+Testing should cover:
 
-- Check all modified files.
-- Remove debugging code and unnecessary files.
-- Check for accidentally included `.env` files or API keys.
-- Verify that no credentials or secrets are committed.
-- Run relevant unit tests.
-- Check that existing functionality is not broken.
-- Confirm imports and dependencies.
-- Update documentation if architecture or interfaces changed.
-- Review the Git diff before committing.
+- Normal operation.
+- Missing or invalid input.
+- LLM failures.
+- Tool failures and timeouts.
+- Invalid structured output.
+- Authorization boundaries.
+- Human approval requirements.
+- Prompt injection attempts through untrusted alert or log content.
+
+After integrating agents, run end-to-end workflow tests.
+
+Use synthetic test data. Do not modify production security systems or databases during testing.
 
 Useful commands:
 
 ```powershell
-git status
-git diff
 pytest -q
 ```
 
-If tests fail, investigate and fix the issue before committing. Do not claim tests passed if they were not run.
+Do not claim tests passed unless they have actually been executed.
 
-## 6. Before Push
+## 5. Git Workflow
 
-Before pushing:
+Use the `main` branch for this single-developer project unless a separate development branch is needed.
 
-1. Ensure the commit contains only related changes.
-2. Pull or rebase the latest shared branch when appropriate.
-3. Resolve conflicts carefully.
-4. Run relevant tests again if integration changed.
-5. Push only to the contributor's feature branch.
+Commit after meaningful milestones.
 
 Example:
 
 ```powershell
-git add .
+git status
+git diff
+git add <specific-files>
 git commit -m "feat: implement SOC investigation agent"
-git push -u origin feature/soc-investigation
+git push
 ```
 
-Avoid using `git add .` if unrelated or sensitive files are present. Prefer explicitly staging the intended files.
+Before committing:
 
-## 7. Pull Request Process
+- Review modified files.
+- Check for accidental secrets or `.env` files.
+- Run relevant tests.
+- Check the Git diff.
+- Update documentation if interfaces or architecture change.
 
-Every completed task must be submitted through a GitHub Pull Request.
+Never commit API keys, passwords, or credentials.
 
-Each PR must include:
+## 6. Documentation Synchronization
 
-- Contributor name.
-- Task completed.
-- Files created or modified.
-- Summary of implementation.
-- Tests performed.
-- Test results.
-- Known limitations.
-- Dependencies on other work.
-- Screenshots or sample outputs when relevant.
+Whenever implementation changes:
 
-Another team member should review the changes before merging.
+- Update the relevant architecture documentation.
+- Update agent responsibilities if behavior changes.
+- Update API contracts if endpoints or payloads change.
+- Keep `AI_CONTEXT.md` consistent with the actual project.
+- Document new dependencies and important design decisions.
 
-Do not merge unreviewed changes into `main`.
+Documentation must describe actual implementation, not planned or assumed functionality.
 
-## 8. Task Change Tracking
+## 7. Definition of Done
 
-Use this table to track work.
+The LangGraph engine is considered complete when:
 
-| Task | Assigned to | Status | Branch | PR |
-|---|---|---|---|---|
-| Supervisor | Sudhavaishnavi | Not started | feature/supervisor | — |
-| SOC Investigation | Bhavana | Not started | feature/soc-investigation | — |
-| Threat Intelligence | Bhavana | Not started | feature/threat-intelligence | — |
-| Incident Response | Rishik | Not started | feature/incident-response | — |
-| Core testing | Rishik | Not started | feature/api-integration | — |
-| FastAPI integration | Rishik | Not started | feature/api-integration | — |
-| Detection Engineering | To be assigned | Pending | — | — |
-| Security Governance | To be assigned | Pending | — | — |
+- All five specialist agents are implemented.
+- The Supervisor coordinates the agents correctly.
+- Shared state and schemas are validated.
+- The main workflows execute successfully.
+- FastAPI endpoints work correctly.
+- Security and authorization boundaries are enforced.
+- Human approval requirements are respected.
+- Unit and integration tests pass.
+- Documentation matches the implementation.
+- The engine is ready for backend integration.
 
-Update this table whenever work starts, changes ownership, is completed, or is merged.
-
-## 9. File Change Reporting
-
-Whenever a contributor changes project files, they must report:
-
-- Their name.
-- Task or feature.
-- Files changed.
-- Purpose of the changes.
-- Tests performed.
-- Commit hash.
-- Pull request link.
-
-This ensures everyone knows who changed what and why.
-
-## 10. Important Collaboration Rules
-
-1. Do not overwrite another contributor's work.
-2. Do not independently change shared schemas without notifying the team.
-3. Coordinate changes to `state.py`, `workflow.py`, and `routing.py`.
-4. Do not change agent interfaces without communicating with dependent contributors.
-5. Do not commit secrets or environment files.
-6. Keep commits small and meaningful.
-7. Do not merge code that has not been reviewed.
-8. Update task status after completing work.
-9. Keep all changes consistent with `architecture.md`.
-10. Ask before introducing new dependencies or unnecessary files.
-
-## 11. Definition of Completed Work
-
-A task is considered complete only when:
-
-- Implementation is finished.
-- Relevant tests pass.
-- Changes are committed.
-- Changes are pushed to the feature branch.
-- Pull Request is created.
-- Changes are reviewed and approved.
-- Changes are merged into the shared branch.
-
-**End of Team Workflow.**
+**End of Development Workflow.**
