@@ -1,0 +1,151 @@
+"""FastAPI routes for the KRYPTRION LangGraph AI Engine."""
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import ValidationError
+
+from app.api.dependencies import get_trusted_user_context
+from app.api.errors import get_or_create_request_id
+from app.config import get_settings
+from app.graph.state import create_initial_state
+from app.logging_config import get_logger
+from app.schemas.api import (
+    HealthResponse,
+    WorkflowExecutionRequest,
+    WorkflowExecutionResponse,
+)
+from app.schemas.common import TrustedUserContext, WorkflowStatus
+from app.security.authorization import AuthorizationError, authorize_workflow_actions
+from app.services.llm_service import LLMConfigurationError
+
+logger = get_logger(__name__)
+
+router = APIRouter()
+
+
+@router.get("/health", response_model=HealthResponse, tags=["health"])
+async def health_check(request: Request) -> HealthResponse:
+    """Return service health status without exposing secrets or internal details."""
+    settings = get_settings()
+    workflow = getattr(request.app.state, "workflow", None)
+    service_status = "ok" if workflow is not None else "degraded"
+    return HealthResponse(
+        status=service_status,
+        service=settings.app_name,
+        version="0.1.0",
+    )
+
+
+@router.post(
+    "/api/v1/workflows/execute",
+    response_model=WorkflowExecutionResponse,
+    tags=["workflows"],
+)
+async def execute_workflow(
+    payload: WorkflowExecutionRequest,
+    request: Request,
+    user_context: TrustedUserContext = Depends(get_trusted_user_context),
+) -> WorkflowExecutionResponse:
+    """Execute the compiled LangGraph SOC workflow for an authenticated request."""
+    workflow = getattr(request.app.state, "workflow", None)
+    if workflow is None or not callable(getattr(workflow, "ainvoke", None)):
+        logger.error("Workflow execution requested while workflow graph is unavailable.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Workflow engine is not available.",
+        )
+
+    request_id = payload.request_id or get_or_create_request_id(request)
+    request.state.request_id = request_id
+
+    try:
+        authorize_workflow_actions(user_context, payload.requested_actions)
+    except AuthorizationError as exc:
+        logger.warning(
+            "Rejected unauthorized workflow request | request_id=%s role=%s",
+            request_id,
+            user_context.role.value,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions for requested workflow actions.",
+        ) from exc
+
+    try:
+        initial_state = create_initial_state(
+            request_id=request_id,
+            user_context=user_context,
+            requested_actions=payload.requested_actions,
+            alert=payload.alert,
+            detection_input=payload.detection_input,
+            governance_input=payload.governance_input,
+        )
+    except ValueError as exc:
+        logger.warning(
+            "Invalid workflow state initialization | request_id=%s error_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid workflow request parameters.",
+        ) from exc
+
+    try:
+        result = await workflow.ainvoke(initial_state)
+    except LLMConfigurationError as exc:
+        logger.error(
+            "Workflow execution failed due to unavailable LLM configuration | request_id=%s error_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI engine configuration is unavailable.",
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "Workflow execution failed unexpectedly | request_id=%s error_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Workflow execution failed due to an internal error.",
+        ) from exc
+
+    final_response = result.get("final_response") if isinstance(result, dict) else None
+    if not isinstance(final_response, dict):
+        logger.error(
+            "Workflow execution did not produce a valid final_response | request_id=%s",
+            request_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Workflow execution failed to produce a valid response.",
+        )
+
+    try:
+        validated_response = WorkflowExecutionResponse.model_validate(final_response)
+    except ValidationError as exc:
+        logger.error(
+            "Workflow final_response failed schema validation | request_id=%s error_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Workflow execution produced an invalid response.",
+        ) from exc
+
+    if validated_response.status == WorkflowStatus.REJECTED:
+        logger.warning(
+            "Workflow request rejected | request_id=%s status=%s",
+            request_id,
+            validated_response.status.value,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Request rejected due to insufficient permissions or invalid workflow scope.",
+        )
+
+    return validated_response

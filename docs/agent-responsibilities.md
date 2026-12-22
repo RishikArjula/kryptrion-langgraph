@@ -485,12 +485,12 @@ The Supervisor must not:
 
 ## 9.1 Standard alert investigation
 
-1. API receives an alert investigation request.
-2. Supervisor selects SOC Investigation and Threat Intelligence.
-3. Both agents analyze their available inputs.
-4. Their results are combined.
-5. Supervisor selects Incident Response if response recommendations are requested or appropriate.
-6. Incident Response generates recommended tasks.
+1. API receives an alert investigation request with trusted backend auth/role/tenant context.
+2. Supervisor validates the requested workflow against trusted authorization context and selects SOC Investigation and Threat Intelligence.
+3. Both agents run in parallel over shared state when their inputs are available independently.
+4. Their results are combined via shared state reducers.
+5. Supervisor routes to Incident Response if response recommendations are requested or appropriate.
+6. Incident Response generates recommended tasks (without executing destructive actions).
 7. Supervisor returns the consolidated result.
 
 ## 9.2 Detection engineering request

@@ -40,6 +40,7 @@ Detection Engineering will follow, and Security Governance will be implemented l
 ## Phase 1 — Project Foundation
 
 **Priority:** Critical
+**Current status:** Phase 1 (foundation, Supervisor, all five specialist agents with internal-only Threat Intelligence) and Phase 2 (API contracts, FastAPI lifecycle/routes, HS256 JWT authentication/authorization/tenant isolation, centralized error handling, integration tests, and API documentation) are implemented and tested (197 passing tests). Persistence/checkpointing, external TI integrations, Groq migration, and live Express integration remain pending.
 
 Objectives:
 
@@ -71,6 +72,7 @@ Completion criteria:
 ## Phase 2 — Shared Schemas and Graph State
 
 **Priority:** Critical
+**Current status:** Implemented and tested (see Phase 1 summary above).
 
 Objectives:
 
@@ -308,6 +310,7 @@ Objectives:
 - Add authorization checks.
 - Add consistent error responses.
 - Add request logging.
+- Configure LangGraph persistence and SQLite checkpointing (`app/persistence/checkpointer.py`, `app/persistence/conversation_store.py`) once the core workflow and API are integrated.
 
 Files:
 

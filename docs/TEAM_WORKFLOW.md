@@ -1,4 +1,4 @@
-# KRYPTRION — Development Workflow
+# KRYPTRION - Development Workflow
 
 ## 1. Development Ownership
 
@@ -22,19 +22,18 @@ Other team members are not assigned separate LangGraph implementation tasks.
 
 Follow this development sequence:
 
-1. Review project architecture and documentation.
-2. Configure environment variables and Gemini integration.
-3. Implement shared schemas and graph state.
-4. Implement the Supervisor.
-5. Implement the SOC Investigation Agent.
-6. Implement the Threat Intelligence Agent.
-7. Implement the Incident Response Agent.
-8. Integrate and test the initial LangGraph workflow.
-9. Implement FastAPI endpoints.
-10. Implement the Detection Engineering Agent.
-11. Implement the Security Governance Agent.
-12. Perform complete integration and security testing.
-13. Prepare for website integration.
+1. Review project architecture and documentation. *(Done)*
+2. Configure environment variables, logging, shared schemas, and graph state. *(Done)*
+3. Implement Gemini LLM service, Supervisor, and core graph routing. *(Done)*
+4. Implement the SOC Investigation Agent. *(Done)*
+5. Implement the Threat Intelligence Agent (internal-only analysis). *(Done)*
+6. Implement the Incident Response Agent. *(Done)*
+7. Integrate and test the initial LangGraph workflow. *(Done)*
+8. Implement FastAPI endpoints, JWT auth/authz, and error handling. *(Done; persistence/checkpointing deferred)*
+9. Implement the Detection Engineering Agent. *(Done)*
+10. Implement the Security Governance Agent. *(Done)*
+11. Perform complete integration and security testing. *(Done — 197 mocked/local tests passing)*
+12. Prepare for website integration. *(API contract & Express guide documented; Express implementation pending)*
 
 Do not skip the initial testing stages to rush into the next agent.
 

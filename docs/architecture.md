@@ -49,22 +49,22 @@ The AI engine will use one shared LangGraph workflow containing a Supervisor and
                         |
                    SUPERVISOR
                         |
-        +---------------+---------------+
-        |               |               |
-        v               v               v
-  SOC Investigation  Threat Intel   Incident Response
-       Agent             Agent           Agent
-        |
-        +-------------------------------+
-        |
-        v
-  Detection Engineering Agent
-        |
-        v
-  Security Governance Agent
-        |
-        v
-  Structured Results
+        +---------------+---------------+---------------+
+        |                               |               |
+        v (parallel when independent)   v               v
+  SOC Investigation               Threat Intel   Detection Engineering /
+       Agent                          Agent      Security Governance
+        |                               |        (role-gated workflows)
+        +---------------+---------------+               |
+                        |                               |
+                        v                               |
+                Incident Response                       |
+                      Agent                             |
+                        |                               |
+                        +---------------+---------------+
+                                        |
+                                        v
+                                Structured Results
         |
         v
   Express Backend
@@ -500,7 +500,9 @@ The LLM should reason over validated information, not replace deterministic secu
 
 ## 9. Persistence and Checkpointing
 
-LangGraph checkpointing will support workflow continuity.
+**Current status:** Persistence modules are empty scaffolds and checkpointing is deferred to a later implementation phase.
+
+LangGraph checkpointing will support workflow continuity once implemented.
 
 Relevant files:
 

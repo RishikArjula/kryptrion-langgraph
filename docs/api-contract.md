@@ -1,190 +1,372 @@
-# KRYPTRION — AI Engine API Contract
+# KRYPTRION — AI Engine API Contract & Express Integration Guide
 
-## 1. Purpose
+This document defines the HTTP API contract and security integration boundary between the KRYPTRION Express backend and the standalone Python FastAPI / LangGraph AI Engine.
 
-This document defines communication between the existing KRYPTRION Express backend and the standalone Python LangGraph AI Engine.
+> **Scope & Status:** The FastAPI AI Engine endpoints, HS256 JWT authentication, role/action authorization, tenant isolation, centralized error handling, and unit/integration tests are implemented in this repository. **Express backend integration is not implemented or tested in this repository**; the Express examples below are illustrative only.
 
-The React frontend must communicate with the Express backend. It must never directly access privileged AI engine endpoints.
+---
 
-## 2. Architecture
+## 1. Architecture & Limitations
 
 ```text
 React Frontend
       |
+      | User Session / App Auth
       v
-Express Backend
+Express Backend  (verifies user, tenant membership, role & permissions)
       |
-      | Authenticated HTTP Request
+      | HTTPS + Short-Lived HS256 Service JWT (Authorization: Bearer)
       v
-FastAPI AI Engine
-      |
-      v
-LangGraph Supervisor
+FastAPI AI Engine (app/main.py -> app/api/routes.py)
       |
       v
-Specialist Agents
+One Shared LangGraph StateGraph (app/graph/workflow.py)
       |
       v
-Structured JSON Response
-      |
-      v
-Express Backend
-      |
-      v
-React Frontend
+Internal Supervisor (app/agents/supervisor.py)
+  ├── Parallel: SOC Investigation + Threat Intelligence (internal-only)
+  └── Conditional: Incident Response -> Detection Engineering -> Security Governance
 ```
 
-## 3. Service Configuration
+Current implementation boundaries:
+- **LLM provider:** Google Gemini (`langchain-google-genai`), configured via `GEMINI_API_KEY` and `GEMINI_MODEL` (default `gemini-2.5-flash`). Groq is not configured.
+- **Threat Intelligence:** Internal-only analysis of validated alert data (`LookupStatus.INTERNAL_ONLY`, `ReputationVerdict.UNAVAILABLE`). No VirusTotal, AbuseIPDB, or outbound threat-intelligence HTTP requests exist.
+- **Human-in-the-loop:** Sensitive recommendations (Incident Response, Detection Engineering, Security Governance) always set `requires_human_approval=True` and `execution_status="recommended"`. No automatic containment or rule deployment is executed.
+- **Persistence:** No Supabase or database persistence is implemented in the AI engine.
 
-The AI engine will initially run locally.
+---
 
-- Default host: `127.0.0.1`
-- Default port: `8000`
-- API prefix: `/api/v1`
-- Protocol: HTTP during local development; HTTPS in production.
+## 2. Endpoints Reference
 
-The Express backend will store the AI engine URL in its server-side environment configuration.
+### 2.1 `GET /health`
 
-## 4. Initial Endpoints
+Operational health check. Does not require authentication and never exposes secrets, configuration values, or internal exceptions.
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/health` | Check service health |
-| POST | `/api/v1/workflows/investigate` | Alert investigation |
-| POST | `/api/v1/workflows/detect` | Detection engineering |
-| POST | `/api/v1/workflows/governance` | Security governance |
-
-The detection and governance endpoints will be implemented when their respective agents are ready.
-
-## 5. Investigation Request
-
-Example request:
+**Response (`200 OK` — `HealthResponse`):**
 
 ```json
 {
-  "request_id": "req-001",
+  "status": "ok",
+  "service": "KRYPTRION LangGraph AI Engine",
+  "version": "0.1.0"
+}
+```
+
+- `status` is `"ok"` when `app.state.workflow` is compiled and ready, or `"degraded"` otherwise.
+- Returns `X-Request-ID` response header.
+
+---
+
+### 2.2 `POST /api/v1/workflows/execute`
+
+Executes the compiled LangGraph SOC workflow for an authenticated, authorized request.
+
+#### Request Headers
+
+| Header | Required | Purpose |
+|---|---|---|
+| `Authorization` | Yes | `Bearer <short-lived-HS256-JWT>` signed with `API_SECRET` |
+| `Content-Type` | Yes | `application/json` |
+| `X-Request-ID` | No | Optional correlation ID (`^[A-Za-z0-9._:-]{1,128}$`). Used if `request_id` is omitted in body; otherwise a `req-<uuid>` ID is generated. Never used for identity or authorization. |
+
+#### Request Body (`WorkflowExecutionRequest`)
+
+`extra="forbid"` is enforced. Client-supplied identity or authorization fields (`user_id`, `role`, `tenant_id`, `permissions`, `user_context`) are **rejected (`422`)** both at the top level and inside `alert`.
+
+| Field | Type | Required | Constraints |
+|---|---|---|---|
+| `request_id` | `string \| null` | No | `^[A-Za-z0-9._:-]{1,128}$` after trim |
+| `alert` | `AlertPayload \| null` | Conditional | Required for `investigate`, `threat_intelligence`, `response_recommendations` |
+| `requested_actions` | `list[WorkflowAction]` | Yes | 1–5 unique items; authoritative execution scope |
+| `detection_input` | `dict \| null` | Conditional | Required (or `alert`) for `detect`; shares 500-node aggregate budget with `governance_input` (max depth 5, 100 items/container, 4096-char strings, 256-char keys) |
+| `governance_input` | `dict \| null` | Conditional | Non-empty dict required for `governance`; shares 500-node aggregate budget |
+
+#### Supported `WorkflowAction` Values & Required Inputs
+
+| `WorkflowAction` | Specialist Agent | Required Input |
+|---|---|---|
+| `investigate` | `soc_investigation` | `alert` |
+| `threat_intelligence` | `threat_intelligence` | `alert` |
+| `response_recommendations` | `incident_response` | `alert` |
+| `detect` | `detection_engineering` | `detection_input` or `alert` |
+| `governance` | `security_governance` | Non-empty `governance_input` |
+
+#### Supported `UserRole` Authorization Matrix (`ROLE_ALLOWED_ACTIONS`)
+
+| `UserRole` | Permitted `WorkflowAction` Values |
+|---|---|
+| `soc_analyst` | `investigate`, `threat_intelligence`, `response_recommendations` |
+| `it_operations` | `investigate`, `response_recommendations` |
+| `security_engineer` | `investigate`, `threat_intelligence`, `detect` |
+| `super_admin` | `investigate`, `threat_intelligence`, `response_recommendations`, `detect`, `governance` |
+
+If `permissions` in the JWT contains explicit `WorkflowAction` names, those restrict the user's allowed actions via set intersection; `permissions` can never expand access beyond `ROLE_ALLOWED_ACTIONS`.
+
+#### Example Request
+
+```json
+{
+  "request_id": "req-20261222-001",
   "alert": {
     "alert_id": "ALT-001",
     "title": "Suspicious PowerShell Execution",
-    "description": "Unusual PowerShell activity detected",
+    "description": "Encoded PowerShell observed contacting 203.0.113.45",
     "severity": "high",
     "source": "endpoint",
-    "timestamp": "2026-12-17T10:00:00Z",
-    "evidence": []
+    "destination_ip": "203.0.113.45",
+    "evidence": [
+      {
+        "evidence_id": "ev-001",
+        "summary": "powershell.exe -nop -w hidden -enc ZQBjAGgAbwA="
+      }
+    ]
   },
   "requested_actions": [
     "investigate",
-    "threat_intelligence",
-    "response_recommendations"
+    "threat_intelligence"
   ]
 }
 ```
 
-This is an illustrative payload. The final schema will be validated against the actual KRYPTRION backend data model before integration.
-
-## 6. Trusted Request Context
-
-Authentication and authorization context must come from the trusted Express backend, not from arbitrary user-supplied alert data.
-
-The service must validate:
-
-- Authenticated user identity.
-- User role.
-- Tenant or organization scope.
-- Permitted workflow.
-- Request authorization.
-
-Use authenticated service-to-service communication. Never trust a role merely because it appears in the JSON request.
-
-## 7. Investigation Response
-
-Example response:
+#### Successful Response (`200 OK` — `WorkflowExecutionResponse`)
 
 ```json
 {
-  "request_id": "req-001",
+  "request_id": "req-20261222-001",
   "status": "completed",
+  "selected_agents": [
+    "soc_investigation",
+    "threat_intelligence"
+  ],
+  "executed_agents": [
+    "soc_investigation",
+    "threat_intelligence"
+  ],
   "investigation": {
-    "summary": "Suspicious PowerShell activity requires further investigation.",
+    "alert_id": "ALT-001",
+    "summary": "Encoded PowerShell execution observed.",
     "original_severity": "high",
     "recommended_severity": "high",
+    "recommended_priority": "P2",
     "findings": [],
+    "evidence_references": ["ev-001"],
     "mitre_attack": [],
-    "confidence": "medium"
+    "confidence": "medium",
+    "uncertainty_and_limitations": ["Decoded script payload not verified."],
+    "recommended_next_steps": ["Inspect PowerShell ScriptBlock logs."]
   },
   "threat_intelligence": {
     "indicators": [],
-    "sources": []
+    "sources": ["internal_alert_analysis"],
+    "unavailable_sources": ["external_threat_intel_feeds"],
+    "limitations": ["External reputation lookups are not configured."]
   },
-  "incident_response": {
-    "recommendations": [],
-    "tasks": []
-  },
-  "errors": []
+  "incident_response": null,
+  "detection_engineering": null,
+  "security_governance": null,
+  "warnings": [],
+  "errors": [],
+  "requires_human_approval": false
 }
 ```
 
-Actual fields will follow the Pydantic response schemas.
+- Whenever `incident_response`, `detection_engineering`, or `security_governance` is non-null, `WorkflowExecutionResponse` enforces `requires_human_approval = true`.
+- `X-Request-ID` is returned in the response headers matching `request_id`.
 
-## 8. Error Handling
+---
 
-Use consistent HTTP status codes:
+## 3. Standardized Error Responses & Status Codes
 
-| Status | Meaning |
-|---|---|
-| 200 | Successful workflow |
-| 400 | Invalid request |
-| 401 | Authentication failure |
-| 403 | Insufficient permissions |
-| 404 | Unknown endpoint or resource |
-| 422 | Schema validation failure |
-| 429 | Rate limit exceeded |
-| 500 | Internal engine error |
-| 503 | AI engine or dependency unavailable |
+All HTTP errors return `ErrorResponse` (`extra="forbid"`) and the `X-Request-ID` header without exposing stack traces, raw exception messages, tokens, secrets, or submitted input values:
 
-Errors must not expose credentials, internal secrets, or sensitive implementation details.
+```json
+{
+  "error": "forbidden",
+  "message": "Insufficient permissions for requested workflow actions.",
+  "request_id": "req-20261222-001"
+}
+```
 
-Partial agent failures should be represented explicitly when successful partial results can safely be returned.
+| Status | `error` Code | Meaning | Special Headers |
+|---|---|---|---|
+| `400` | `bad_request` | Invalid workflow state initialization | `X-Request-ID` |
+| `401` | `authentication_required` | Missing, malformed, expired, or invalid JWT | `WWW-Authenticate: Bearer`, `X-Request-ID` |
+| `403` | `forbidden` | Authenticated role/permissions do not allow requested actions | `X-Request-ID` |
+| `404` | `not_found` | Unknown endpoint | `X-Request-ID` |
+| `405` | `method_not_allowed` | Unsupported HTTP method | `X-Request-ID` |
+| `422` | `validation_error` | Pydantic request validation failure | `X-Request-ID` |
+| `500` | `internal_server_error` | Unexpected engine failure or invalid workflow output | `X-Request-ID` |
+| `503` | `service_unavailable` | Workflow graph unavailable or missing LLM configuration | `X-Request-ID` |
 
-## 9. Security Requirements
+---
 
-- Only the Express backend should access privileged AI endpoints.
-- Authenticate service-to-service requests.
-- Enforce authorization before workflow execution.
-- Preserve tenant isolation.
-- Validate every request.
-- Apply request size limits and timeouts.
-- Never expose API keys in responses.
-- Require human approval for sensitive operations.
-- Record relevant audit events.
-- Never allow the LLM to override security controls.
+## 4. Express-to-FastAPI Security Integration Guide
 
-## 10. Integration Responsibilities
+### Trusted Backend Flow
 
-### Express Backend
+1. **Frontend** sends an authenticated user request to the **Express backend**.
+2. **Express** authenticates the user session.
+3. **Express** verifies that the user belongs to the requested tenant and is authorized for the operation.
+4. **Express** derives the user's `role` and `permissions` from trusted server-side records (never from client-supplied headers or request body).
+5. **Express** mints a short-lived **HS256 JWT** signed with the shared `API_SECRET`.
+6. **Express** forwards the request to FastAPI with `Authorization: Bearer <jwt>` and an optional `X-Request-ID`.
+7. **FastAPI** validates the HS256 signature, `iss`, `aud`, `iat`, `exp`, maximum TTL, and all required claims.
+8. **FastAPI** enforces `ROLE_ALLOWED_ACTIONS` (and optional restrictive `permissions`).
+9. **FastAPI** executes the LangGraph workflow with `TrustedUserContext` (preserving `tenant_id` from the JWT) and returns `WorkflowExecutionResponse`.
+10. **Express** returns the authorized result to the frontend.
 
-- Authenticate the user.
-- Determine authorized tenant and role context.
-- Validate access to requested operations.
-- Construct the AI engine request.
-- Call FastAPI.
-- Validate and store or transform results as appropriate.
-- Return authorized results to the frontend.
+### Required JWT Claims
 
-### FastAPI AI Engine
+| Claim | Type | Requirement |
+|---|---|---|
+| `sub` | `string` | Authenticated user ID (1–256 chars, non-blank) |
+| `role` | `string` | Valid `UserRole`: `soc_analyst`, `it_operations`, `security_engineer`, `super_admin` |
+| `tenant_id` | `string` | Verified tenant ID (1–256 chars, non-blank) |
+| `permissions` | `list[string]` | Bounded list (max 100 unique non-blank strings) |
+| `iss` | `string` | Must match `JWT_ISSUER` (default `kryptrion-backend`) |
+| `aud` | `string` | Must match `JWT_AUDIENCE` (default `kryptrion-langgraph`) |
+| `iat` | `number` | Issued-at Unix timestamp (cannot exceed `now + JWT_CLOCK_SKEW_SECONDS`) |
+| `exp` | `number` | Expiration Unix timestamp (`exp > iat` and `exp - iat <= JWT_MAX_TTL_SECONDS`) |
+| `jti` | `string` | Unique token identifier (1–256 chars, non-blank) |
 
-- Authenticate the backend service.
-- Validate incoming schemas.
-- Validate trusted request context.
-- Invoke the appropriate LangGraph workflow.
-- Validate agent outputs.
-- Return structured JSON.
-- Record appropriate execution logs.
+### JWT Configuration (`app/config.py`)
 
-## 11. Implementation Rule
+| Env Var | Default | Constraints |
+|---|---|---|
+| `API_SECRET` | `None` (required in `production`) | Minimum 32 UTF-8 bytes when set; fails closed if unset |
+| `JWT_ISSUER` | `kryptrion-backend` | Non-empty string |
+| `JWT_AUDIENCE` | `kryptrion-langgraph` | Non-empty string |
+| `JWT_MAX_TTL_SECONDS` | `300` | Integer `30..3600` |
+| `JWT_CLOCK_SKEW_SECONDS` | `30` | Integer `0..120` |
 
-The API contract may evolve as implementation progresses.
+### Critical Security Rules
 
-Any changes to request fields, response fields, authentication, or endpoints must be reflected in this document and coordinated with the Express backend.
+- `API_SECRET` must **never** reach the browser or frontend bundle.
+- Express **must** verify tenant membership before issuing a token; FastAPI trusts the Express boundary for user/tenant claims.
+- The frontend must **never** call privileged FastAPI endpoints directly.
+- Production deployments require **HTTPS** and network/firewall restrictions so only Express can reach FastAPI.
+- `jti` is required and validated, but **no replay-detection storage is currently implemented** in FastAPI; keep `exp` short (`<= 300s`).
 
-**End of API Contract.**
+---
+
+## 5. Illustrative Express Integration Example (Node.js)
+
+> **Illustrative only:** This snippet is a reference pattern for the separate Express repository and is not implemented or tested here.
+
+Server-side environment variables in Express:
+- `AI_ENGINE_URL=http://127.0.0.1:8000` (HTTPS in production)
+- `API_SECRET=<same 32+ byte secret as FastAPI>`
+- `JWT_ISSUER=kryptrion-backend`
+- `JWT_AUDIENCE=kryptrion-langgraph`
+
+```javascript
+import crypto from "node:crypto";
+import jwt from "jsonwebtoken";
+
+export async function forwardWorkflowToAiEngine({
+  verifiedUser,   // Derived from Express auth + tenant-membership check
+  workflowBody,   // { request_id?, alert?, requested_actions, detection_input?, governance_input? }
+  correlationId,  // Optional request ID
+}) {
+  const secret = process.env.API_SECRET;
+  if (!secret || Buffer.byteLength(secret, "utf8") < 32) {
+    throw new Error("Server configuration error: missing or weak API_SECRET.");
+  }
+
+  const requestId = correlationId || `req-${crypto.randomUUID()}`;
+  const serviceToken = jwt.sign(
+    {
+      sub: verifiedUser.id,
+      role: verifiedUser.role,
+      tenant_id: verifiedUser.tenantId,
+      permissions: verifiedUser.permissions ?? [],
+      jti: crypto.randomUUID(),
+    },
+    secret,
+    {
+      algorithm: "HS256",
+      issuer: process.env.JWT_ISSUER || "kryptrion-backend",
+      audience: process.env.JWT_AUDIENCE || "kryptrion-langgraph",
+      expiresIn: 120, // Short-lived (<= JWT_MAX_TTL_SECONDS)
+    }
+  );
+
+  const response = await fetch(`${process.env.AI_ENGINE_URL}/api/v1/workflows/execute`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${serviceToken}`,
+      "X-Request-ID": requestId,
+    },
+    body: JSON.stringify({ ...workflowBody, request_id: requestId }),
+  });
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    // Handle standardized ErrorResponse ({ error, message, request_id })
+    // 401 -> service auth failure; 403 -> role/action forbidden;
+    // 422 -> invalid payload; 500/503 -> AI engine unavailable/error
+    const err = new Error(data.message || "AI engine request failed.");
+    err.statusCode = response.status;
+    err.code = data.error;
+    err.requestId = data.request_id || requestId;
+    throw err;
+  }
+
+  return data;
+}
+```
+
+---
+
+## 6. Local Development & Deployment Guide (Windows PowerShell)
+
+1. **Create and activate the virtual environment:**
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+2. **Install dependencies:**
+   ```powershell
+   pip install -r requirements.txt
+   ```
+3. **Configure environment variables:**
+   ```powershell
+   Copy-Item .env.example .env
+   python -c "import secrets; print(secrets.token_urlsafe(48))"
+   ```
+   Set `API_SECRET` (at least 32 UTF-8 bytes) and `GEMINI_API_KEY` in `.env`. Never commit `.env`.
+4. **Run the test suite:**
+   ```powershell
+   .\.venv\Scripts\pytest.exe -v
+   ```
+5. **Start FastAPI with Uvicorn:**
+   ```powershell
+   .\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
+   ```
+6. **Verify health check:**
+   ```powershell
+   Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -Method Get
+   ```
+7. **Example workflow request (PowerShell):**
+   ```powershell
+   $token = "<short-lived-HS256-JWT>"
+   $body = @{
+       request_id = "req-ps-001"
+       alert = @{
+           alert_id = "ALT-PS-1"
+           title = "Suspicious PowerShell Execution"
+           severity = "high"
+           source = "endpoint"
+       }
+       requested_actions = @("investigate", "threat_intelligence")
+   } | ConvertTo-Json -Depth 5
+
+   Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/workflows/execute" `
+       -Method Post `
+       -Headers @{ Authorization = "Bearer $token"; "X-Request-ID" = "req-ps-001" } `
+       -ContentType "application/json" `
+       -Body $body
+   ```
+8. **Production requirements:** Set `APP_ENV=production`, configure a strong `API_SECRET` (>= 32 bytes), terminate TLS with HTTPS, restrict FastAPI network access to the Express backend only, and keep `GEMINI_API_KEY` and `API_SECRET` out of client bundles and logs.
