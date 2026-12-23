@@ -342,3 +342,211 @@ def test_workflow_conditional_detection_governance_and_unavailable_agents() -> N
     assert len(gov_res["errors"]) == 1
     assert gov_res["errors"][0].agent == "security_governance"
     assert sec_eng.role == UserRole.SECURITY_ENGINEER
+
+
+@pytest.mark.asyncio
+async def test_llm_service_groq_init_async_dict_validation_and_safe_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLMService initializes ChatGroq lazily, supports sync/async dict validation, and hides provider errors."""
+    import app.services.llm_service as llm_mod
+
+    captured_kwargs: list[dict] = []
+    fake_groq_model = _make_mock_chat_model(
+        structured_return={"selected_agents": ["soc_investigation"], "rationale": "Dict output"}
+    )
+
+    # Support async ainvoke on the mocked structured model
+    async def _async_invoke(_messages):
+        return {"selected_agents": ["soc_investigation"], "rationale": "Async dict output"}
+
+    fake_groq_model.with_structured_output.return_value.ainvoke = _async_invoke
+
+    def _fake_chat_groq(**kwargs):
+        captured_kwargs.append(kwargs)
+        return fake_groq_model
+
+    monkeypatch.setattr(llm_mod, "ChatGroq", _fake_chat_groq)
+
+    settings = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        groq_api_key="gsk_test_only_groq_secret_value_123456",
+        groq_model="openai/gpt-oss-20b",
+    )
+    svc = LLMService(settings=settings, temperature=0.0, timeout=25.0, max_retries=3)
+    assert svc.provider == "groq"
+    assert svc.model_name == "openai/gpt-oss-20b"
+    assert svc.is_configured() is True
+    assert captured_kwargs == []  # Lazy initialization
+
+    sync_plan = svc.invoke_structured([], SupervisorRoutingPlan)
+    assert isinstance(sync_plan, SupervisorRoutingPlan)
+    assert sync_plan.selected_agents == ["soc_investigation"]
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0] == {
+        "model": "openai/gpt-oss-20b",
+        "groq_api_key": "gsk_test_only_groq_secret_value_123456",
+        "temperature": 0.0,
+        "request_timeout": 25.0,
+        "max_retries": 3,
+    }
+
+    async_plan = await svc.ainvoke_structured([], SupervisorRoutingPlan)
+    assert isinstance(async_plan, SupervisorRoutingPlan)
+    assert async_plan.rationale == "Async dict output"
+    assert len(captured_kwargs) == 1  # Reuses cached ChatGroq instance
+
+    # Invalid structured output is rejected as LLMInvocationError without leaking raw details
+    invalid_model = _make_mock_chat_model(structured_return={"unexpected_field": "bad"})
+    invalid_svc = LLMService(settings=Settings(_env_file=None), chat_model=invalid_model)
+    with pytest.raises(LLMInvocationError):
+        invalid_svc.invoke_structured([], SupervisorRoutingPlan)
+
+    # Provider exception message containing a secret must not leak in LLMInvocationError
+    secret_exc_model = _make_mock_chat_model(
+        side_effect=RuntimeError("HTTP 401 Authorization: Bearer gsk_leaked_secret_999")
+    )
+    secret_exc_svc = LLMService(settings=Settings(_env_file=None), chat_model=secret_exc_model)
+    with pytest.raises(LLMInvocationError) as exc_info:
+        secret_exc_svc.invoke_structured([], SupervisorRoutingPlan)
+    assert "gsk_leaked_secret_999" not in str(exc_info.value)
+    assert "Bearer" not in str(exc_info.value)
+
+
+def test_build_workflow_shares_single_llm_service_across_llm_agents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """build_workflow() shares one LLMService instance across Supervisor and 4 LLM agents; TI stays independent."""
+    import app.graph.workflow as wf_mod
+
+    recorded: dict[str, object] = {}
+
+    class _SpySupervisor(Supervisor):
+        def __init__(self, *, llm_service=None):
+            recorded["supervisor"] = llm_service
+            super().__init__(llm_service=llm_service)
+
+    class _SpyInv:
+        def __init__(self, *, llm_service=None):
+            recorded["soc_investigation"] = llm_service
+
+    class _SpyIR:
+        def __init__(self, *, llm_service=None):
+            recorded["incident_response"] = llm_service
+
+    class _SpyDet:
+        def __init__(self, *, llm_service=None):
+            recorded["detection_engineering"] = llm_service
+
+    class _SpyGov:
+        def __init__(self, *, llm_service=None):
+            recorded["security_governance"] = llm_service
+
+    class _SpyTI:
+        def __init__(self):
+            recorded["threat_intelligence"] = "independent"
+
+    monkeypatch.setattr(wf_mod, "Supervisor", _SpySupervisor)
+    monkeypatch.setattr(wf_mod, "SOCInvestigationAgent", _SpyInv)
+    monkeypatch.setattr(wf_mod, "IncidentResponseAgent", _SpyIR)
+    monkeypatch.setattr(wf_mod, "DetectionEngineeringAgent", _SpyDet)
+    monkeypatch.setattr(wf_mod, "SecurityGovernanceAgent", _SpyGov)
+    monkeypatch.setattr(wf_mod, "ThreatIntelligenceAgent", _SpyTI)
+
+    # 1. Default shared instance created once
+    wf_mod.build_workflow()
+    shared = recorded["supervisor"]
+    assert isinstance(shared, LLMService)
+    for key in ("soc_investigation", "incident_response", "detection_engineering", "security_governance"):
+        assert recorded[key] is shared
+    assert recorded["threat_intelligence"] == "independent"
+
+    # 2. Explicitly injected instance is preserved
+    recorded.clear()
+    explicit = LLMService(settings=Settings(_env_file=None))
+    wf_mod.build_workflow(llm_service=explicit)
+    for key in ("supervisor", "soc_investigation", "incident_response", "detection_engineering", "security_governance"):
+        assert recorded[key] is explicit
+
+
+@pytest.mark.asyncio
+async def test_llm_service_suppresses_exception_chains_on_init_and_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Init, sync, and async provider failures raise sanitized LLMInvocationError with suppressed chains."""
+    import traceback
+
+    import app.services.llm_service as llm_mod
+
+    # 1. Groq initialization exception with fake API key
+    def _failing_groq(**_kwargs):
+        raise RuntimeError("Groq SDK error with gsk_init_secret_leaked_12345")
+
+    monkeypatch.setattr(llm_mod, "ChatGroq", _failing_groq)
+    groq_svc = LLMService(
+        settings=Settings(
+            _env_file=None,
+            llm_provider="groq",
+            groq_api_key="gsk_init_secret_leaked_12345",
+        )
+    )
+    with pytest.raises(LLMInvocationError) as groq_exc:
+        groq_svc.get_chat_model()
+    assert groq_exc.value.__cause__ is None
+    assert groq_exc.value.__suppress_context__ is True
+    assert "gsk_init_secret_leaked_12345" not in str(groq_exc.value)
+    assert "gsk_init_secret_leaked_12345" not in "".join(
+        traceback.format_exception(groq_exc.value)
+    )
+
+    # 2. Gemini initialization exception with fake API key
+    def _failing_gemini(**_kwargs):
+        raise RuntimeError("Gemini SDK error with AIzaSyInitSecretLeaked12345")
+
+    monkeypatch.setattr(llm_mod, "ChatGoogleGenerativeAI", _failing_gemini)
+    gemini_svc = LLMService(
+        settings=Settings(
+            _env_file=None,
+            llm_provider="gemini",
+            gemini_api_key="AIzaSyInitSecretLeaked12345",
+        )
+    )
+    with pytest.raises(LLMInvocationError) as gemini_exc:
+        gemini_svc.get_chat_model()
+    assert gemini_exc.value.__cause__ is None
+    assert gemini_exc.value.__suppress_context__ is True
+    assert "AIzaSyInitSecretLeaked12345" not in str(gemini_exc.value)
+    assert "AIzaSyInitSecretLeaked12345" not in "".join(
+        traceback.format_exception(gemini_exc.value)
+    )
+
+    # 3. Sync invocation exception with fake API key
+    sync_fail_model = _make_mock_chat_model(
+        side_effect=RuntimeError("Sync HTTP 401 Bearer gsk_sync_secret_leaked_123")
+    )
+    sync_svc = LLMService(settings=Settings(_env_file=None), chat_model=sync_fail_model)
+    with pytest.raises(LLMInvocationError) as sync_exc:
+        sync_svc.invoke_structured([], SupervisorRoutingPlan)
+    assert sync_exc.value.__cause__ is None
+    assert sync_exc.value.__suppress_context__ is True
+    assert "gsk_sync_secret_leaked_123" not in str(sync_exc.value)
+    assert "gsk_sync_secret_leaked_123" not in "".join(
+        traceback.format_exception(sync_exc.value)
+    )
+
+    # 4. Async invocation exception with fake API key
+    async def _async_fail(_messages):
+        raise RuntimeError("Async HTTP 401 Bearer gsk_async_secret_leaked_456")
+
+    async_fail_model = _make_mock_chat_model()
+    async_fail_model.with_structured_output.return_value.ainvoke = _async_fail
+    async_svc = LLMService(settings=Settings(_env_file=None), chat_model=async_fail_model)
+    with pytest.raises(LLMInvocationError) as async_exc:
+        await async_svc.ainvoke_structured([], SupervisorRoutingPlan)
+    assert async_exc.value.__cause__ is None
+    assert async_exc.value.__suppress_context__ is True
+    assert "gsk_async_secret_leaked_456" not in str(async_exc.value)
+    assert "gsk_async_secret_leaked_456" not in "".join(
+        traceback.format_exception(async_exc.value)
+    )

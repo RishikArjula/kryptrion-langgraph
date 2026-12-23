@@ -1,8 +1,7 @@
 """Centralized LLM service for the KRYPTRION LangGraph AI Engine.
 
-Currently uses Google Gemini (`langchain-google-genai`) via `app/config.py`.
-Structured with a provider abstraction ready for future migration to Groq API
-(`openai/gpt-oss-20b`) without modifying `app/config.py` in this phase.
+Defaults to Groq (`langchain-groq`, model `openai/gpt-oss-20b`) via `app/config.py`,
+while preserving explicit Google Gemini (`langchain-google-genai`) support.
 """
 
 from typing import Any, Literal, TypeVar
@@ -10,6 +9,7 @@ from typing import Any, Literal, TypeVar
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
@@ -42,7 +42,7 @@ class LLMService:
         self,
         *,
         settings: Settings | None = None,
-        provider: LLMProvider = "gemini",
+        provider: LLMProvider | None = None,
         model_name: str | None = None,
         temperature: float = 0.0,
         timeout: float = 30.0,
@@ -50,7 +50,9 @@ class LLMService:
         chat_model: BaseChatModel | None = None,
     ) -> None:
         self._settings = settings or get_settings()
-        self._provider: LLMProvider = provider
+        self._provider: LLMProvider = (
+            provider if provider is not None else self._settings.llm_provider
+        )
         self._temperature = temperature
         self._timeout = timeout
         self._max_retries = max_retries
@@ -58,8 +60,8 @@ class LLMService:
 
         if model_name is not None and model_name.strip():
             self._model_name = model_name.strip()
-        elif provider == "groq":
-            self._model_name = DEFAULT_GROQ_MODEL
+        elif self._provider == "groq":
+            self._model_name = self._settings.groq_model
         else:
             self._model_name = self._settings.gemini_model
 
@@ -77,6 +79,9 @@ class LLMService:
         """Return True if an injected chat model or required provider API key is present."""
         if self._chat_model is not None:
             return True
+        if self._provider == "groq":
+            key = self._settings.groq_api_key
+            return key is not None and bool(key.get_secret_value().strip())
         if self._provider == "gemini":
             key = self._settings.gemini_api_key
             return key is not None and bool(key.get_secret_value().strip())
@@ -85,6 +90,36 @@ class LLMService:
     def get_chat_model(self) -> BaseChatModel:
         """Return the configured LangChain chat model or raise LLMConfigurationError."""
         if self._chat_model is not None:
+            return self._chat_model
+
+        if self._provider == "groq":
+            api_key = self._settings.groq_api_key
+            if api_key is None or not api_key.get_secret_value().strip():
+                raise LLMConfigurationError(
+                    "GROQ_API_KEY is not configured. Set it in the environment before invoking the LLM."
+                )
+            logger.info(
+                "Initializing ChatGroq",
+                extra={"provider": "groq", "model": self._model_name},
+            )
+            try:
+                self._chat_model = ChatGroq(
+                    model=self._model_name,
+                    groq_api_key=api_key.get_secret_value(),
+                    temperature=self._temperature,
+                    request_timeout=self._timeout,
+                    max_retries=self._max_retries,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Chat model initialization failed",
+                    extra={
+                        "provider": "groq",
+                        "model": self._model_name,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise LLMInvocationError("Failed to initialize Groq chat model.") from None
             return self._chat_model
 
         if self._provider == "gemini":
@@ -97,19 +132,25 @@ class LLMService:
                 "Initializing ChatGoogleGenerativeAI",
                 extra={"provider": "gemini", "model": self._model_name},
             )
-            self._chat_model = ChatGoogleGenerativeAI(
-                model=self._model_name,
-                google_api_key=api_key.get_secret_value(),
-                temperature=self._temperature,
-                timeout=self._timeout,
-                max_retries=self._max_retries,
-            )
+            try:
+                self._chat_model = ChatGoogleGenerativeAI(
+                    model=self._model_name,
+                    google_api_key=api_key.get_secret_value(),
+                    temperature=self._temperature,
+                    timeout=self._timeout,
+                    max_retries=self._max_retries,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Chat model initialization failed",
+                    extra={
+                        "provider": "gemini",
+                        "model": self._model_name,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise LLMInvocationError("Failed to initialize Gemini chat model.") from None
             return self._chat_model
-
-        if self._provider == "groq":
-            raise LLMConfigurationError(
-                f"Groq provider (target model '{DEFAULT_GROQ_MODEL}') is not yet enabled in configuration."
-            )
 
         raise LLMConfigurationError(f"Unsupported LLM provider '{self._provider}'.")
 
@@ -131,11 +172,15 @@ class LLMService:
         except Exception as exc:
             logger.warning(
                 "Structured LLM invocation failed",
-                extra={"provider": self._provider, "schema": schema.__name__},
+                extra={
+                    "provider": self._provider,
+                    "schema": schema.__name__,
+                    "error_type": type(exc).__name__,
+                },
             )
             raise LLMInvocationError(
-                f"Structured LLM invocation failed for {schema.__name__}: {exc}"
-            ) from exc
+                f"Structured LLM invocation failed for {schema.__name__}."
+            ) from None
 
     async def ainvoke_structured(
         self,
@@ -155,8 +200,12 @@ class LLMService:
         except Exception as exc:
             logger.warning(
                 "Async structured LLM invocation failed",
-                extra={"provider": self._provider, "schema": schema.__name__},
+                extra={
+                    "provider": self._provider,
+                    "schema": schema.__name__,
+                    "error_type": type(exc).__name__,
+                },
             )
             raise LLMInvocationError(
-                f"Async structured LLM invocation failed for {schema.__name__}: {exc}"
-            ) from exc
+                f"Async structured LLM invocation failed for {schema.__name__}."
+            ) from None

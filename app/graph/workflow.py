@@ -63,19 +63,20 @@ def build_workflow(
         node_overrides: Optional mapping of specialist agent names to node
             callables (used in tests and incrementally as agents are implemented).
     """
-    active_supervisor = supervisor or Supervisor(llm_service=llm_service)
+    shared_llm_service = llm_service or LLMService()
+    active_supervisor = supervisor or Supervisor(llm_service=shared_llm_service)
     active_investigation_agent = soc_investigation_agent or SOCInvestigationAgent(
-        llm_service=llm_service
+        llm_service=shared_llm_service
     )
     active_threat_intel_agent = threat_intelligence_agent or ThreatIntelligenceAgent()
     active_incident_response_agent = incident_response_agent or IncidentResponseAgent(
-        llm_service=llm_service
+        llm_service=shared_llm_service
     )
     active_detection_agent = detection_engineering_agent or DetectionEngineeringAgent(
-        llm_service=llm_service
+        llm_service=shared_llm_service
     )
     active_governance_agent = security_governance_agent or SecurityGovernanceAgent(
-        llm_service=llm_service
+        llm_service=shared_llm_service
     )
     overrides = node_overrides or {}
 

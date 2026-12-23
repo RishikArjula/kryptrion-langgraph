@@ -27,7 +27,12 @@ class Settings(BaseSettings):
     api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000, ge=1, le=65535)
 
-    # Google Gemini
+    # LLM Provider & Groq
+    llm_provider: Literal["gemini", "groq"] = Field(default="groq")
+    groq_api_key: SecretStr | None = Field(default=None)
+    groq_model: str = Field(default="openai/gpt-oss-20b")
+
+    # Google Gemini (backward-compatible)
     gemini_api_key: SecretStr | None = Field(default=None)
     gemini_model: str = Field(default="gemini-2.5-flash")
 
@@ -61,6 +66,22 @@ class Settings(BaseSettings):
             raise ValueError(f"Invalid log_level '{value}'. Must be one of {sorted(valid_levels)}.")
         return normalized
 
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def normalize_llm_provider(cls, value: str | None) -> str:
+        """Normalize LLM provider name before Literal validation."""
+        if not isinstance(value, str):
+            raise ValueError("llm_provider must be a string.")
+        return value.strip().lower()
+
+    @field_validator("groq_model", mode="before")
+    @classmethod
+    def default_groq_model_if_empty(cls, value: str | None) -> str:
+        """Fall back to default Groq model when env var is blank."""
+        if value is None or not str(value).strip():
+            return "openai/gpt-oss-20b"
+        return str(value).strip()
+
     @field_validator("gemini_model", mode="before")
     @classmethod
     def default_gemini_model_if_empty(cls, value: str | None) -> str:
@@ -78,6 +99,7 @@ class Settings(BaseSettings):
         return value.strip()
 
     @field_validator(
+        "groq_api_key",
         "gemini_api_key",
         "api_secret",
         "virustotal_api_key",

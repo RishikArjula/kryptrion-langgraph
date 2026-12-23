@@ -55,6 +55,8 @@ def _isolate_settings_and_logging():
 
 def test_settings_defaults_and_empty_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     """Empty env strings for secrets should normalize to None and defaults apply."""
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.setenv("GROQ_MODEL", "")
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("API_SECRET", "   ")
     monkeypatch.setenv("GEMINI_MODEL", "")
@@ -62,20 +64,28 @@ def test_settings_defaults_and_empty_secrets(monkeypatch: pytest.MonkeyPatch) ->
 
     settings = Settings(_env_file=None)
     assert settings.app_name == "KRYPTRION LangGraph AI Engine"
+    assert settings.llm_provider == "groq"
+    assert settings.groq_api_key is None
+    assert settings.groq_model == "openai/gpt-oss-20b"
     assert settings.gemini_api_key is None
     assert settings.api_secret is None
     assert settings.gemini_model == "gemini-2.5-flash"
     assert settings.log_level == "DEBUG"
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, llm_provider="unsupported_provider")
 
 
 def test_settings_masks_secrets_in_repr() -> None:
     """SecretStr fields must not expose raw credential values in string output."""
     settings = Settings(
         _env_file=None,
+        groq_api_key="gsk_test_fake_groq_secret_key_1234567890",
         gemini_api_key="super-secret-gemini-key",
         api_secret="super-secret-api-token-32-bytes-min",
     )
     rendered = repr(settings)
+    assert "gsk_test_fake_groq_secret_key_1234567890" not in rendered
     assert "super-secret-gemini-key" not in rendered
     assert "super-secret-api-token-32-bytes-min" not in rendered
     assert get_settings() is get_settings()
@@ -155,6 +165,20 @@ def test_logging_redacts_secrets_and_avoids_duplicate_handlers() -> None:
     assert "token_xyz" not in record.msg
     assert "[REDACTED]" in record.msg
     assert get_logger("kryptrion.test").name == "kryptrion.test"
+
+    # Groq gsk_ keys and groq_api_key fields are redacted alongside Gemini keys
+    groq_sample = (
+        "groq_api_key=raw-eq-val "
+        '{"groq_api_key": "raw-groq-val"} '
+        "gsk_testFakeGroqKeyValue1234567890 AIzaSyFakeGoogleKeyValue123456"
+    )
+    redacted_groq = SecretRedactingFilter.redact_text(groq_sample)
+    assert "raw-eq-val" not in redacted_groq
+    assert "raw-groq-val" not in redacted_groq
+    assert "gsk_testFakeGroqKeyValue1234567890" not in redacted_groq
+    assert "AIzaSyFakeGoogleKeyValue123456" not in redacted_groq
+    assert "[REDACTED_GROQ_KEY]" in redacted_groq
+    assert "[REDACTED_GOOGLE_KEY]" in redacted_groq
 
 
 def test_logging_redacts_nested_args_without_mutation_and_redacts_tracebacks() -> None:

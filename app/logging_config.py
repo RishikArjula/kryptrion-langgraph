@@ -58,9 +58,10 @@ class SecretRedactingFilter(logging.Filter):
         # JSON-style "key": "value"
         (
             re.compile(
-                r'(?i)(["\'](?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|'
-                r'client[_-]?secret|private[_-]?key|signing[_-]?key|jwt|x-api-key|'
-                r'authorization|token|password|passwd|secret)["\']\s*:\s*["\'])([^"\']+)(["\'])'
+                r'(?i)(["\'](?:(?:groq|gemini)[_-]?api[_-]?key|api[_-]?key|api[_-]?secret|'
+                r'access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|'
+                r'signing[_-]?key|jwt|x-api-key|authorization|token|password|passwd|secret)'
+                r'["\']\s*:\s*["\'])([^"\']+)(["\'])'
             ),
             r"\1[REDACTED]\3",
         ),
@@ -72,7 +73,7 @@ class SecretRedactingFilter(logging.Filter):
         # key=value or key: value
         (
             re.compile(
-                r"(?i)\b(api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|"
+                r"(?i)\b((?:(?:groq|gemini)[_-]?)?api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|"
                 r"client[_-]?secret|private[_-]?key|signing[_-]?key|jwt|x-api-key|"
                 r"authorization|token|password|passwd|secret)(\s*[:=]\s*)([^\s,;\"'\]\}]+)"
             ),
@@ -87,6 +88,11 @@ class SecretRedactingFilter(logging.Filter):
         (
             re.compile(r"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\b"),
             "[REDACTED_JWT]",
+        ),
+        # Groq API keys
+        (
+            re.compile(r"\bgsk_[0-9A-Za-z\-_]{20,}\b"),
+            "[REDACTED_GROQ_KEY]",
         ),
         # Google API keys
         (
