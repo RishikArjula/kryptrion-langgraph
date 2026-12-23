@@ -22,6 +22,7 @@ Strict security and proposal-only rules:
 3. NEVER invent evidence IDs or unsupported MITRE mappings. Only cite `evidence_id` values actually supplied in the alert's `evidence` list; leave `evidence_references` empty and `evidence_reference` null if no valid `evidence_id` exists.
 4. Proposals only: NEVER deploy, enable, disable, or execute rules or queries against production SIEMs.
 5. Every recommendation and overall result MUST have requires_human_approval=True and execution_status="recommended".
+6. Keep Sigma YAML proposals concise. Ensure `rule_content` is a valid JSON string using valid JSON escaping for newlines (`\n`) and quotation marks (`\"`), and NEVER include Markdown code fences around rule content.
 """
 
 _DELIMITER_START = "<<<UNTRUSTED_DETECTION_DATA>>>"

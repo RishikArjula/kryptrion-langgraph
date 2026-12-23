@@ -22,6 +22,7 @@ Strict security and execution rules:
 5. Every task MUST have execution_status="recommended" and requires_human_approval=True.
 6. Set is_destructive=True for any task proposing a destructive or service-impacting action (such as isolating a host, disabling an account, terminating a process, deleting files, or blocking network traffic).
 7. Set overall requires_human_approval=True on the response plan.
+8. For every task, `suggested_sla_hours` MUST be an integer between 1 and 8760 inclusive when an SLA is justified, or `null` when no SLA is justified—never a float, string, or boolean.
 """
 
 _DELIMITER_START = "<<<UNTRUSTED_INCIDENT_DATA>>>"

@@ -390,6 +390,7 @@ async def test_llm_service_groq_init_async_dict_validation_and_safe_errors(
         "temperature": 0.0,
         "request_timeout": 25.0,
         "max_retries": 3,
+        "max_tokens": 8192,
     }
 
     async_plan = await svc.ainvoke_structured([], SupervisorRoutingPlan)
@@ -550,3 +551,446 @@ async def test_llm_service_suppresses_exception_chains_on_init_and_invocation(
     assert "gsk_async_secret_leaked_456" not in "".join(
         traceback.format_exception(async_exc.value)
     )
+
+
+@pytest.mark.asyncio
+async def test_llm_service_groq_uses_json_mode_injects_instructions_and_gemini_unchanged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Groq uses method='json_mode' with non-mutating schema instructions; Gemini stays unchanged."""
+    import logging
+
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    groq_mock = _make_mock_chat_model(
+        structured_return={"selected_agents": ["soc_investigation"], "rationale": "OK"}
+    )
+
+    async def _async_ok(_messages):
+        return {"selected_agents": ["soc_investigation"], "rationale": "Async OK"}
+
+    groq_mock.with_structured_output.return_value.ainvoke = _async_ok
+
+    groq_svc = LLMService(
+        settings=Settings(_env_file=None, llm_provider="groq"),
+        chat_model=groq_mock,
+    )
+
+    orig_sys = SystemMessage(content="System role")
+    orig_human = HumanMessage(content="User alert")
+    caller_messages = [orig_sys, orig_human]
+
+    groq_svc.invoke_structured(caller_messages, SupervisorRoutingPlan)
+    await groq_svc.ainvoke_structured([orig_human], SupervisorRoutingPlan)
+
+    # Caller messages and SystemMessage were not mutated
+    assert len(caller_messages) == 2
+    assert orig_sys.content == "System role"
+
+    assert groq_mock.with_structured_output.call_count == 2
+    for call in groq_mock.with_structured_output.call_args_list:
+        assert call.args == (SupervisorRoutingPlan,)
+        assert call.kwargs == {"method": "json_mode"}
+
+    # Schema format instructions injected into copied messages
+    sync_sent_msgs = groq_mock.with_structured_output.return_value.invoke.call_args.args[0]
+    assert isinstance(sync_sent_msgs[0], SystemMessage)
+    assert "System role" in sync_sent_msgs[0].content
+    assert "JSON" in sync_sent_msgs[0].content
+    assert "selected_agents" in sync_sent_msgs[0].content
+
+    gemini_mock = _make_mock_chat_model(
+        structured_return={"selected_agents": ["soc_investigation"], "rationale": "Gemini OK"}
+    )
+    gemini_svc = LLMService(
+        settings=Settings(_env_file=None),
+        provider="gemini",
+        chat_model=gemini_mock,
+    )
+    gemini_svc.invoke_structured(caller_messages, SupervisorRoutingPlan)
+    gemini_mock.with_structured_output.assert_called_once_with(SupervisorRoutingPlan)
+    gemini_sent_msgs = gemini_mock.with_structured_output.return_value.invoke.call_args.args[0]
+    assert gemini_sent_msgs is caller_messages
+
+    # Warning log records safe metadata (including status_code & provider_error_code) without raw message
+    class _FakeAPIStatusError(Exception):
+        def __init__(self) -> None:
+            super().__init__("secret-provider-error-msg")
+            self.status_code = 400
+            self.body = {
+                "error": {
+                    "code": "json_validate_failed",
+                    "message": "secret-provider-body-message",
+                }
+            }
+
+    failing_mock = _make_mock_chat_model(side_effect=_FakeAPIStatusError())
+    failing_svc = LLMService(
+        settings=Settings(_env_file=None, llm_provider="groq"),
+        chat_model=failing_mock,
+    )
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(LLMInvocationError):
+            failing_svc.invoke_structured([], SupervisorRoutingPlan)
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "provider=groq" in log_text
+    assert "schema=SupervisorRoutingPlan" in log_text
+    assert "error_type=_FakeAPIStatusError" in log_text
+    assert "status_code=400" in log_text
+    assert "provider_error_code=json_validate_failed" in log_text
+    assert "secret-provider-error-msg" not in log_text
+    assert "secret-provider-body-message" not in log_text
+
+
+@pytest.mark.asyncio
+async def test_groq_json_mode_rejects_malformed_json_and_extra_forbid() -> None:
+    """Groq json_mode rejects malformed JSON output and extra='forbid' fields on sync and async paths."""
+    from langchain_core.exceptions import OutputParserException
+
+    # 1. Malformed JSON / OutputParserException
+    malformed_mock = _make_mock_chat_model(
+        side_effect=OutputParserException("Invalid json: {bad")
+    )
+
+    async def _async_malformed(_messages):
+        raise OutputParserException("Invalid json: {bad")
+
+    malformed_mock.with_structured_output.return_value.ainvoke = _async_malformed
+    malformed_svc = LLMService(
+        settings=Settings(_env_file=None, llm_provider="groq"),
+        chat_model=malformed_mock,
+    )
+    with pytest.raises(LLMInvocationError) as sync_exc:
+        malformed_svc.invoke_structured([], SupervisorRoutingPlan)
+    assert sync_exc.value.__cause__ is None
+    with pytest.raises(LLMInvocationError) as async_exc:
+        await malformed_svc.ainvoke_structured([], SupervisorRoutingPlan)
+    assert async_exc.value.__cause__ is None
+
+    # 2. extra="forbid" violation rejected deterministically
+    extra_payload = {
+        "selected_agents": ["soc_investigation"],
+        "rationale": "OK",
+        "unexpected_extra": "forbidden",
+    }
+    extra_mock = _make_mock_chat_model(structured_return=extra_payload)
+
+    async def _async_extra(_messages):
+        return extra_payload
+
+    extra_mock.with_structured_output.return_value.ainvoke = _async_extra
+    extra_svc = LLMService(
+        settings=Settings(_env_file=None, llm_provider="groq"),
+        chat_model=extra_mock,
+    )
+    with pytest.raises(LLMInvocationError):
+        extra_svc.invoke_structured([], SupervisorRoutingPlan)
+    with pytest.raises(LLMInvocationError):
+        await extra_svc.ainvoke_structured([], SupervisorRoutingPlan)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schema_cls", "bad_payload"),
+    [
+        (
+            IncidentResponseResult,
+            {
+                "related_alert_id": "ALT-1",
+                "summary": "IR",
+                "recommendations": [],
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "title": "Isolate",
+                        "description": "Isolate host",
+                        "category": "containment",
+                        "priority": "P1",
+                        "suggested_owner_role": "it_operations",
+                        "related_alert_id": "ALT-1",
+                        "recommended_steps": ["Isolate"],
+                        "suggested_sla_hours": 0,  # violates ge=1
+                        "is_destructive": True,
+                        "requires_human_approval": True,
+                        "execution_status": "recommended",
+                    }
+                ],
+                "requires_human_approval": True,
+                "limitations": [],
+            },
+        ),
+        (
+            IncidentResponseResult,
+            {
+                "related_alert_id": "ALT-1",
+                "summary": "IR",
+                "recommendations": [],
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "title": "Isolate",
+                        "description": "Isolate host",
+                        "category": "containment",
+                        "priority": "P1",
+                        "suggested_owner_role": "it_operations",
+                        "related_alert_id": "ALT-1",
+                        "recommended_steps": ["Isolate"],
+                        "suggested_sla_hours": 9000,  # violates le=8760
+                        "is_destructive": True,
+                        "requires_human_approval": True,
+                        "execution_status": "recommended",
+                    }
+                ],
+                "requires_human_approval": True,
+                "limitations": [],
+            },
+        ),
+        (
+            IncidentResponseResult,
+            {
+                "related_alert_id": "ALT-1",
+                "summary": "IR",
+                "recommendations": [],
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "title": "Isolate",
+                        "description": "Isolate host",
+                        "category": "containment",
+                        "priority": "P1",
+                        "suggested_owner_role": "it_operations",
+                        "related_alert_id": "ALT-1",
+                        "recommended_steps": ["Isolate"],
+                        "is_destructive": True,
+                        "requires_human_approval": True,
+                        "execution_status": "executed",  # violates Literal["recommended"]
+                    }
+                ],
+                "requires_human_approval": True,
+                "limitations": [],
+            },
+        ),
+        (
+            IncidentResponseResult,
+            {
+                "related_alert_id": "ALT-1",
+                "summary": "",  # violates min_length=1
+                "recommendations": [],
+                "tasks": [],
+                "requires_human_approval": True,
+                "limitations": [],
+            },
+        ),
+        (
+            IncidentResponseResult,
+            {
+                "related_alert_id": "ALT-1",
+                "summary": "x" * 4001,  # violates max_length=4000
+                "recommendations": [],
+                "tasks": [],
+                "requires_human_approval": True,
+                "limitations": [],
+            },
+        ),
+        (
+            IncidentResponseResult,
+            {
+                "related_alert_id": "ALT-1",
+                "summary": "Valid summary",
+                "recommendations": ["rec"] * 51,  # violates max_length=50 items
+                "tasks": [],
+                "requires_human_approval": True,
+                "limitations": [],
+            },
+        ),
+    ],
+)
+async def test_groq_deterministic_pydantic_validation_rejects_out_of_bounds_and_executed(
+    schema_cls, bad_payload: dict
+) -> None:
+    """Both sync and async Groq paths deterministically reject ge/le and Literal violations."""
+    mock_model = _make_mock_chat_model(structured_return=bad_payload)
+
+    async def _async_bad(_messages):
+        return bad_payload
+
+    mock_model.with_structured_output.return_value.ainvoke = _async_bad
+    svc = LLMService(
+        settings=Settings(_env_file=None, llm_provider="groq"),
+        chat_model=mock_model,
+    )
+
+    with pytest.raises(LLMInvocationError) as sync_exc:
+        svc.invoke_structured([], schema_cls)
+    assert sync_exc.value.__cause__ is None
+
+    with pytest.raises(LLMInvocationError) as async_exc:
+        await svc.ainvoke_structured([], schema_cls)
+    assert async_exc.value.__cause__ is None
+
+
+def test_safe_provider_error_code_allowlist() -> None:
+    """Unsafe provider_error_code values are rejected by allowlist."""
+    from app.services.llm_service import _extract_safe_provider_error_meta
+
+    class _ExcWithCode(Exception):
+        def __init__(self, code: str) -> None:
+            self.status_code = 400
+            self.body = {"error": {"code": code, "message": "raw-msg"}}
+
+    assert _extract_safe_provider_error_meta(_ExcWithCode("json_validate-failed_1")) == (
+        400,
+        "json_validate-failed_1",
+    )
+    for unsafe_code in (
+        "bad code with spaces",
+        "bad\ncode",
+        "secret=gsk_123",
+        "a" * 65,
+        "",
+    ):
+        assert _extract_safe_provider_error_meta(_ExcWithCode(unsafe_code)) == (400, None)
+
+
+def _incident_response_payload_with_sla(sla_value: object) -> dict:
+    return {
+        "related_alert_id": "ALT-1",
+        "summary": "IR plan",
+        "recommendations": ["Review endpoint telemetry"],
+        "tasks": [
+            {
+                "task_id": "t1",
+                "title": "Inspect host",
+                "description": "Inspect PowerShell logs on host.",
+                "category": "investigation",
+                "priority": "P2",
+                "suggested_owner_role": "SOC Analyst",
+                "related_alert_id": "ALT-1",
+                "recommended_steps": ["Check EventID 4104"],
+                "suggested_sla_hours": sla_value,
+                "requires_human_approval": True,
+                "is_destructive": False,
+                "expected_outcome": "Confirm scope",
+                "risk_and_impact": "None",
+                "execution_status": "recommended",
+            }
+        ],
+        "requires_human_approval": True,
+        "limitations": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_incident_response_strict_sla_validation() -> None:
+    """IncidentResponseResult enforces strict int 1..8760 or null on dict and instance outputs."""
+    # Valid integer (24) and null (None) accepted on sync and async paths
+    for valid_sla in (24, None):
+        payload = _incident_response_payload_with_sla(valid_sla)
+        mock_model = _make_mock_chat_model(structured_return=payload)
+
+        async def _async_ok(_messages, _p=payload):
+            return _p
+
+        mock_model.with_structured_output.return_value.ainvoke = _async_ok
+        svc = LLMService(
+            settings=Settings(_env_file=None, llm_provider="groq"),
+            chat_model=mock_model,
+        )
+        sync_res = svc.invoke_structured([], IncidentResponseResult)
+        async_res = await svc.ainvoke_structured([], IncidentResponseResult)
+        assert sync_res.tasks[0].suggested_sla_hours == valid_sla
+        assert async_res.tasks[0].suggested_sla_hours == valid_sla
+
+    # Invalid SLA values (4.5, True, False, "24", 0, 9000) rejected on sync and async paths
+    for bad_sla in (4.5, True, False, "24", 0, 9000):
+        bad_payload = _incident_response_payload_with_sla(bad_sla)
+        mock_model = _make_mock_chat_model(structured_return=bad_payload)
+
+        async def _async_bad(_messages, _p=bad_payload):
+            return _p
+
+        mock_model.with_structured_output.return_value.ainvoke = _async_bad
+        svc = LLMService(
+            settings=Settings(_env_file=None, llm_provider="groq"),
+            chat_model=mock_model,
+        )
+        with pytest.raises(LLMInvocationError) as sync_exc:
+            svc.invoke_structured([], IncidentResponseResult)
+        assert sync_exc.value.__cause__ is None
+        with pytest.raises(LLMInvocationError) as async_exc:
+            await svc.ainvoke_structured([], IncidentResponseResult)
+        assert async_exc.value.__cause__ is None
+
+    # Already-constructed IncidentResponseResult instances also enforce strict SLA validation
+    for valid_sla in (1, 24, 8760, None):
+        inst = IncidentResponseResult.model_validate(
+            _incident_response_payload_with_sla(valid_sla)
+        )
+        mock_model = _make_mock_chat_model(structured_return=inst)
+
+        async def _async_inst(_messages, _inst=inst):
+            return _inst
+
+        mock_model.with_structured_output.return_value.ainvoke = _async_inst
+        svc = LLMService(
+            settings=Settings(_env_file=None, llm_provider="groq"),
+            chat_model=mock_model,
+        )
+        assert svc.invoke_structured([], IncidentResponseResult).tasks[0].suggested_sla_hours == valid_sla
+        assert (await svc.ainvoke_structured([], IncidentResponseResult)).tasks[0].suggested_sla_hours == valid_sla
+
+    for bad_sla in (4.5, True, False, "24", 0, 9000):
+        bad_task = ResponseTask.model_construct(
+            task_id="t1",
+            title="Inspect host",
+            description="Inspect PowerShell logs on host.",
+            category="investigation",
+            priority="P2",
+            suggested_owner_role="SOC Analyst",
+            related_alert_id="ALT-1",
+            recommended_steps=["Check EventID 4104"],
+            suggested_sla_hours=bad_sla,
+            requires_human_approval=True,
+            is_destructive=False,
+            expected_outcome="Confirm scope",
+            risk_and_impact="None",
+            execution_status="recommended",
+        )
+        bad_inst = IncidentResponseResult.model_construct(
+            related_alert_id="ALT-1",
+            summary="IR plan",
+            recommendations=["Review endpoint telemetry"],
+            tasks=[bad_task],
+            requires_human_approval=True,
+            limitations=[],
+        )
+        mock_model = _make_mock_chat_model(structured_return=bad_inst)
+
+        async def _async_bad_inst(_messages, _inst=bad_inst):
+            return _inst
+
+        mock_model.with_structured_output.return_value.ainvoke = _async_bad_inst
+        svc = LLMService(
+            settings=Settings(_env_file=None, llm_provider="groq"),
+            chat_model=mock_model,
+        )
+        with pytest.raises(LLMInvocationError) as sync_exc:
+            svc.invoke_structured([], IncidentResponseResult)
+        assert sync_exc.value.__cause__ is None
+        with pytest.raises(LLMInvocationError) as async_exc:
+            await svc.ainvoke_structured([], IncidentResponseResult)
+        assert async_exc.value.__cause__ is None
+
+
+def test_detection_engineering_prompt_json_escaping_and_security_rules() -> None:
+    """Detection prompt includes concise JSON escaping rules and preserves all security controls."""
+    from app.prompts.detection_engineering_prompt import (
+        DETECTION_ENGINEERING_SYSTEM_PROMPT,
+    )
+
+    assert "concise" in DETECTION_ENGINEERING_SYSTEM_PROMPT.lower()
+    assert "rule_content" in DETECTION_ENGINEERING_SYSTEM_PROMPT
+    assert "Markdown" in DETECTION_ENGINEERING_SYSTEM_PROMPT
+    assert "<<<UNTRUSTED_DETECTION_DATA>>>" in DETECTION_ENGINEERING_SYSTEM_PROMPT
+    assert "requires_human_approval=True" in DETECTION_ENGINEERING_SYSTEM_PROMPT
+    assert 'execution_status="recommended"' in DETECTION_ENGINEERING_SYSTEM_PROMPT
