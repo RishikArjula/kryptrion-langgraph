@@ -25,14 +25,14 @@ Detection Engineering will follow, and Security Governance will be implemented l
 | Programming language | Python |
 | Agent orchestration | LangGraph |
 | LLM integration | LangChain |
-| LLM provider | Google Gemini |
+| LLM provider | Groq (`openai/gpt-oss-20b` default) / Google Gemini |
 | API framework | FastAPI |
 | API server | Uvicorn |
 | Data validation | Pydantic |
 | Configuration | Pydantic Settings / dotenv |
 | HTTP requests | HTTPX |
 | Testing | Pytest |
-| Persistence | LangGraph Checkpointing |
+| Persistence | Supabase PostgreSQL (`psycopg` `AsyncConnectionPool` + RLS); LangGraph Checkpointing deferred |
 | Version control | Git and GitHub |
 
 # 3. Development Phases
@@ -40,7 +40,7 @@ Detection Engineering will follow, and Security Governance will be implemented l
 ## Phase 1 — Project Foundation
 
 **Priority:** Critical
-**Current status:** Phase 1 (foundation, Supervisor, all five specialist agents with internal-only Threat Intelligence) and Phase 2 (API contracts, FastAPI lifecycle/routes, HS256 JWT authentication/authorization/tenant isolation, centralized error handling, integration tests, and API documentation) are implemented and tested (197 passing tests). Persistence/checkpointing, external TI integrations, Groq migration, and live Express integration remain pending.
+**Current status:** Phases 1–4 are implemented and offline-tested (`237 passed, 3 skipped` with mocked LLM/persistence and test secrets; the 3 skipped tests are opt-in live Groq tests gated behind `RUN_LIVE_GROQ_TESTS=1`). This includes the Supervisor, all five specialist agents (with internal-only Threat Intelligence), FastAPI contracts/lifecycle/routes, HS256 JWT authentication/authorization/tenant isolation, centralized error handling, Groq migration (`openai/gpt-oss-20b` default with Gemini compatibility), and the PostgreSQL persistence layer + SQL RLS migrations (`app/persistence/conversation_store.py`, `migrations/001_initial_schema.sql`, `migrations/002_rls_and_roles.sql`). Live Supabase migration execution and real DB RLS validation, LangGraph checkpointing, external TI integrations, and live Express integration remain deferred.
 
 Objectives:
 

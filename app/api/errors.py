@@ -24,6 +24,7 @@ _HTTP_ERROR_CODES: dict[int, tuple[str, str]] = {
     ),
     status.HTTP_404_NOT_FOUND: ("not_found", "The requested resource was not found."),
     status.HTTP_405_METHOD_NOT_ALLOWED: ("method_not_allowed", "Method not allowed."),
+    status.HTTP_409_CONFLICT: ("conflict", "A workflow with this request_id already exists."),
     status.HTTP_422_UNPROCESSABLE_CONTENT: ("validation_error", "Request validation failed."),
     status.HTTP_500_INTERNAL_SERVER_ERROR: (
         "internal_server_error",

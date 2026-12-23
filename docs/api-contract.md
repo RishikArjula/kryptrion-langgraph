@@ -29,10 +29,10 @@ Internal Supervisor (app/agents/supervisor.py)
 ```
 
 Current implementation boundaries:
-- **LLM provider:** Google Gemini (`langchain-google-genai`), configured via `GEMINI_API_KEY` and `GEMINI_MODEL` (default `gemini-2.5-flash`). Groq is not configured.
+- **LLM provider:** Groq (`langchain-groq`, default `openai/gpt-oss-20b` via `GROQ_API_KEY` and `GROQ_MODEL`) with backward-compatible Google Gemini support (`langchain-google-genai`, `GEMINI_API_KEY` and `GEMINI_MODEL`, default `gemini-2.5-flash`).
 - **Threat Intelligence:** Internal-only analysis of validated alert data (`LookupStatus.INTERNAL_ONLY`, `ReputationVerdict.UNAVAILABLE`). No VirusTotal, AbuseIPDB, or outbound threat-intelligence HTTP requests exist.
-- **Human-in-the-loop:** Sensitive recommendations (Incident Response, Detection Engineering, Security Governance) always set `requires_human_approval=True` and `execution_status="recommended"`. No automatic containment or rule deployment is executed.
-- **Persistence:** No Supabase or database persistence is implemented in the AI engine.
+- **Human-in-the-loop:** Sensitive recommendations (Incident Response, Detection Engineering, Security Governance) always set `requires_human_approval=True` and `execution_status="recommended"` at both the Pydantic schema layer and the PostgreSQL `CHECK` constraint layer (`migrations/001_initial_schema.sql`). No automatic containment or rule deployment is executed.
+- **Persistence:** Async PostgreSQL persistence (`app/persistence/conversation_store.py`) using `psycopg` `AsyncConnectionPool` (`prepare_threshold=None`) persists `workflow_runs`, `alerts`, specialist outputs, and append-only `audit_events` in one atomic transaction scoped by transaction-local `app.current_tenant_id` (`SELECT set_config('app.current_tenant_id', %s, true)`). SQL migrations (`migrations/001_initial_schema.sql`, `migrations/002_rls_and_roles.sql`) define `ENABLE` + `FORCE ROW LEVEL SECURITY`, composite `(tenant_id, workflow_run_id)` foreign keys, and the least-privilege non-owner `kryptrion_engine_runtime` role (`SELECT, INSERT` only; `NOBYPASSRLS`). Live Supabase migration execution, real DB RLS validation, and LangGraph checkpointing remain deferred.
 
 ---
 
@@ -194,9 +194,10 @@ All HTTP errors return `ErrorResponse` (`extra="forbid"`) and the `X-Request-ID`
 | `403` | `forbidden` | Authenticated role/permissions do not allow requested actions | `X-Request-ID` |
 | `404` | `not_found` | Unknown endpoint | `X-Request-ID` |
 | `405` | `method_not_allowed` | Unsupported HTTP method | `X-Request-ID` |
+| `409` | `conflict` | Duplicate `(tenant_id, request_id)` conflict in `workflow_runs` | `X-Request-ID` |
 | `422` | `validation_error` | Pydantic request validation failure | `X-Request-ID` |
 | `500` | `internal_server_error` | Unexpected engine failure or invalid workflow output | `X-Request-ID` |
-| `503` | `service_unavailable` | Workflow graph unavailable or missing LLM configuration | `X-Request-ID` |
+| `503` | `service_unavailable` | Workflow graph unavailable, missing LLM configuration, or persistence service failure | `X-Request-ID` |
 
 ---
 
@@ -336,7 +337,7 @@ export async function forwardWorkflowToAiEngine({
    Copy-Item .env.example .env
    python -c "import secrets; print(secrets.token_urlsafe(48))"
    ```
-   Set `API_SECRET` (at least 32 UTF-8 bytes) and `GEMINI_API_KEY` in `.env`. Never commit `.env`.
+   Set `API_SECRET` (at least 32 UTF-8 bytes) and `GROQ_API_KEY` (or `GEMINI_API_KEY` when `LLM_PROVIDER=gemini`) in `.env`. In `development`, `test`, or `staging`, `DATABASE_URL` is optional; in `production`, `DATABASE_URL` is required and must use the least-privilege non-owner `kryptrion_engine_runtime` role. Never commit `.env`.
 4. **Run the test suite:**
    ```powershell
    .\.venv\Scripts\pytest.exe -v
@@ -369,4 +370,4 @@ export async function forwardWorkflowToAiEngine({
        -ContentType "application/json" `
        -Body $body
    ```
-8. **Production requirements:** Set `APP_ENV=production`, configure a strong `API_SECRET` (>= 32 bytes), terminate TLS with HTTPS, restrict FastAPI network access to the Express backend only, and keep `GEMINI_API_KEY` and `API_SECRET` out of client bundles and logs.
+8. **Production requirements:** Set `APP_ENV=production`, configure a strong `API_SECRET` (>= 32 bytes) and `DATABASE_URL` (using the non-owner `kryptrion_engine_runtime` role with `SELECT, INSERT` only and `NOBYPASSRLS`; apply `migrations/001_initial_schema.sql` and `migrations/002_rls_and_roles.sql` out-of-band with a privileged owner role), terminate TLS with HTTPS, restrict FastAPI network access to the Express backend only, and keep `GROQ_API_KEY`, `GEMINI_API_KEY`, `DATABASE_URL`, and `API_SECRET` out of client bundles and logs.

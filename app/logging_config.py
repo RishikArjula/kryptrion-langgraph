@@ -19,7 +19,8 @@ from typing import Any
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)^(?:.*[_-])?(?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret|private[_-]?key|signing[_-]?key|jwt|secret|token|password|"
-    r"passwd|authorization|bearer|credential|x-api-key)$"
+    r"passwd|pgpassword|database[_-]?url|postgres[_-]?url|dsn|authorization|bearer|"
+    r"credential|x-api-key)$"
 )
 
 _STANDARD_RECORD_ATTRS = frozenset(
@@ -60,7 +61,8 @@ class SecretRedactingFilter(logging.Filter):
             re.compile(
                 r'(?i)(["\'](?:(?:groq|gemini)[_-]?api[_-]?key|api[_-]?key|api[_-]?secret|'
                 r'access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|'
-                r'signing[_-]?key|jwt|x-api-key|authorization|token|password|passwd|secret)'
+                r'signing[_-]?key|jwt|x-api-key|authorization|token|password|passwd|pgpassword|'
+                r'database[_-]?url|postgres[_-]?url|dsn|secret)'
                 r'["\']\s*:\s*["\'])([^"\']+)(["\'])'
             ),
             r"\1[REDACTED]\3",
@@ -75,13 +77,14 @@ class SecretRedactingFilter(logging.Filter):
             re.compile(
                 r"(?i)\b((?:(?:groq|gemini)[_-]?)?api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|"
                 r"client[_-]?secret|private[_-]?key|signing[_-]?key|jwt|x-api-key|"
-                r"authorization|token|password|passwd|secret)(\s*[:=]\s*)([^\s,;\"'\]\}]+)"
+                r"authorization|token|password|passwd|pgpassword|database[_-]?url|postgres[_-]?url|dsn|secret)"
+                r"(\s*[:=]\s*)([^\s,;\"'\]\}]+)"
             ),
             r"\1\2[REDACTED]",
         ),
-        # URL embedded credentials: scheme://user:pass@host
+        # URL / PostgreSQL DSN embedded credentials: scheme://user:pass@host
         (
-            re.compile(r"(?i)(https?://[^:\s/@]+:)([^@\s/]+)(@)"),
+            re.compile(r"(?i)((?:https?|postgres(?:ql)?)://[^:\s/@]+:)([^@\s/]+)(@)"),
             r"\1[REDACTED]\3",
         ),
         # JWT compact serialization (header.payload.signature)

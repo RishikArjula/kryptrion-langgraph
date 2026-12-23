@@ -86,12 +86,12 @@ def _validate_timestamp_claim(value: Any, reason: str) -> int | float:
     return value
 
 
-def verify_service_jwt(
+def _verify_service_jwt_impl(
     token: str,
     *,
     settings: Settings | None = None,
-) -> TrustedUserContext:
-    """Verify an HS256 service JWT and return a TrustedUserContext from verified claims."""
+) -> tuple[TrustedUserContext, str]:
+    """Verify an HS256 service JWT and return (TrustedUserContext, jti)."""
     if not isinstance(token, str) or not token.strip() or len(token) > MAX_JWT_TOKEN_LENGTH:
         logger.warning("Authentication rejected | reason=malformed_token")
         raise AuthenticationError("Authentication failed.")
@@ -174,7 +174,7 @@ def verify_service_jwt(
     try:
         user_id = _validate_non_empty_str_claim(claims, "sub")
         tenant_id = _validate_non_empty_str_claim(claims, "tenant_id")
-        _validate_non_empty_str_claim(claims, "jti")
+        jti = _validate_non_empty_str_claim(claims, "jti")
         role_str = _validate_non_empty_str_claim(claims, "role")
         role = UserRole(role_str)
     except ValueError:
@@ -187,7 +187,7 @@ def verify_service_jwt(
         raise AuthenticationError("Authentication failed.")
 
     try:
-        return TrustedUserContext(
+        context = TrustedUserContext(
             user_id=user_id,
             role=role,
             tenant_id=tenant_id,
@@ -196,6 +196,27 @@ def verify_service_jwt(
     except (ValidationError, ValueError):
         logger.warning("Authentication rejected | reason=invalid_trusted_context")
         raise AuthenticationError("Authentication failed.") from None
+
+    return context, jti
+
+
+def verify_service_jwt(
+    token: str,
+    *,
+    settings: Settings | None = None,
+) -> TrustedUserContext:
+    """Validate an HS256 service JWT and return TrustedUserContext."""
+    context, _ = verify_service_jwt_with_jti(token, settings=settings)
+    return context
+
+
+def verify_service_jwt_with_jti(
+    token: str,
+    *,
+    settings: Settings | None = None,
+) -> tuple[TrustedUserContext, str]:
+    """Validate an HS256 service JWT and return (TrustedUserContext, jti)."""
+    return _verify_service_jwt_impl(token, settings=settings)
 
 
 def authenticate_authorization_header(
@@ -206,3 +227,13 @@ def authenticate_authorization_header(
     """Authenticate an HTTP Authorization header and return TrustedUserContext."""
     token = extract_bearer_token(authorization_header)
     return verify_service_jwt(token, settings=settings)
+
+
+def authenticate_authorization_header_with_jti(
+    authorization_header: str | None,
+    *,
+    settings: Settings | None = None,
+) -> tuple[TrustedUserContext, str]:
+    """Authenticate an HTTP Authorization header and return (TrustedUserContext, jti)."""
+    token = extract_bearer_token(authorization_header)
+    return verify_service_jwt_with_jti(token, settings=settings)

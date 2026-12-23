@@ -98,18 +98,27 @@ def test_settings_rejects_invalid_log_level() -> None:
 
 
 def test_settings_production_secret_and_backend_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Production requires api_secret, and kryptrion_backend_url must be valid HTTP/HTTPS."""
+    """Production requires api_secret and database_url, and kryptrion_backend_url must be valid HTTP/HTTPS."""
     # Production without api_secret fails
     with pytest.raises(ValidationError):
         Settings(_env_file=None, app_env="production", api_secret=None)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, app_env="production", api_secret="   ")
+    # Production without database_url fails
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            api_secret="prod-secret-value-at-least-32-bytes",
+            database_url=None,
+        )
 
     # Valid production config succeeds
     prod = Settings(
         _env_file=None,
         app_env="production",
         api_secret="prod-secret-value-at-least-32-bytes",
+        database_url="postgresql://kryptrion:test-pw@db.example.local:5432/postgres",
         kryptrion_backend_url="https://api.kryptrion.local:8443",
     )
     assert prod.app_env == "production"

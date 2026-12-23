@@ -8,6 +8,7 @@ from app.api.errors import get_or_create_request_id
 from app.config import get_settings
 from app.graph.state import create_initial_state
 from app.logging_config import get_logger
+from app.persistence import DuplicateRequestError, PersistenceError
 from app.schemas.api import (
     HealthResponse,
     WorkflowExecutionRequest,
@@ -147,5 +148,37 @@ async def execute_workflow(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Request rejected due to insufficient permissions or invalid workflow scope.",
         )
+
+    repository = getattr(request.app.state, "repository", None)
+    if repository is not None:
+        verified_jti = getattr(request.state, "verified_jwt_jti", None)
+        if not isinstance(verified_jti, str) or not verified_jti.strip():
+            verified_jti = None
+        try:
+            await repository.save_workflow_execution(
+                user_context=user_context,
+                request=payload,
+                response=validated_response,
+                jti=verified_jti,
+            )
+        except DuplicateRequestError as exc:
+            logger.warning(
+                "Duplicate workflow request_id rejected | request_id=%s",
+                request_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A workflow with this request_id already exists.",
+            ) from exc
+        except PersistenceError as exc:
+            logger.error(
+                "Workflow persistence failed | request_id=%s error_type=%s",
+                request_id,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Persistence service is temporarily unavailable.",
+            ) from exc
 
     return validated_response
