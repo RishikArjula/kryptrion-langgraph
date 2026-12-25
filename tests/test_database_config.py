@@ -103,12 +103,20 @@ def test_migrations_exist_and_enforce_rls_constraints_and_least_privilege() -> N
     sql_1 = m1.read_text(encoding="utf-8")
     sql_2 = m2.read_text(encoding="utf-8")
 
-    # All 8 tables present in schema and RLS migration
+    # Dedicated soc_engine schema + all 8 tables present in schema and RLS migration
+    assert "CREATE SCHEMA IF NOT EXISTS soc_engine;" in sql_1
+    assert "RAISE EXCEPTION" in sql_1
+    assert "RAISE EXCEPTION" in sql_2
+    assert "REVOKE ALL ON SCHEMA soc_engine FROM PUBLIC;" in sql_2
+    assert "REVOKE ALL ON SCHEMA soc_engine FROM anon;" in sql_2
+    assert "REVOKE ALL ON SCHEMA soc_engine FROM authenticated;" in sql_2
+    assert "GRANT USAGE ON SCHEMA soc_engine TO kryptrion_engine_runtime;" in sql_2
+
     for table in TENANT_TABLES:
-        assert f"CREATE TABLE IF NOT EXISTS public.{table}" in sql_1
-        assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;" in sql_2
-        assert f"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;" in sql_2
-        assert f"ON public.{table}" in sql_2
+        assert f"CREATE TABLE IF NOT EXISTS soc_engine.{table}" in sql_1
+        assert f"ALTER TABLE soc_engine.{table} ENABLE ROW LEVEL SECURITY;" in sql_2
+        assert f"ALTER TABLE soc_engine.{table} FORCE ROW LEVEL SECURITY;" in sql_2
+        assert f"ON soc_engine.{table}" in sql_2
 
     # Human approval & recommendation-only CHECK constraints
     assert "CHECK (requires_human_approval = TRUE)" in sql_1
@@ -137,9 +145,10 @@ def test_migrations_enforce_composite_tenant_foreign_keys() -> None:
     sql_1 = (MIGRATIONS_DIR / "001_initial_schema.sql").read_text(encoding="utf-8")
 
     assert "CONSTRAINT uq_workflow_runs_tenant_id UNIQUE (tenant_id, id)" in sql_1
-    assert "REFERENCES public.workflow_runs(id)" not in sql_1
+    assert "REFERENCES soc_engine.workflow_runs(id)" not in sql_1
+    assert "REFERENCES public.workflow_runs" not in sql_1
     assert sql_1.count("FOREIGN KEY (tenant_id, workflow_run_id)") == 6
-    assert sql_1.count("REFERENCES public.workflow_runs(tenant_id, id)") == 6
+    assert sql_1.count("REFERENCES soc_engine.workflow_runs(tenant_id, id)") == 6
 
     expected_fk_names = (
         "fk_alerts_workflow_run_tenant",

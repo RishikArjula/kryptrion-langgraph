@@ -26,6 +26,19 @@ from app.security.authorization import (
 TEST_SIGNING_SECRET = "test-only-hs256-signing-secret-do-not-use-in-prod-32bytes"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_offline_security_settings(monkeypatch: pytest.MonkeyPatch):
+    """Ensure offline security tests never load a live DATABASE_URL from .env."""
+    from app.config import get_settings
+
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
 def _test_settings(**overrides: Any) -> Settings:
     defaults: dict[str, Any] = {
         "_env_file": None,

@@ -35,6 +35,17 @@ from app.schemas.investigation import InvestigationResult
 from app.schemas.threat_intel import ThreatIntelResult
 
 
+@pytest.fixture(autouse=True)
+def _isolate_offline_persistence_settings(monkeypatch: pytest.MonkeyPatch):
+    """Ensure offline persistence tests never load a live DATABASE_URL from .env."""
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
 class _FakeCursor:
     """Minimal async cursor recording executed SQL statements and parameters."""
 
@@ -56,11 +67,11 @@ class _FakeCursor:
             assert self._conn.fail_exception is not None
             raise self._conn.fail_exception
 
-        if "INSERT INTO public.workflow_runs" in normalized:
+        if "INSERT INTO soc_engine.workflow_runs" in normalized:
             self._next_row = (self._conn.workflow_run_id,)
-        elif "INSERT INTO public.audit_events" in normalized:
+        elif "INSERT INTO soc_engine.audit_events" in normalized:
             self._next_row = (self._conn.audit_event_id,)
-        elif "FROM public.workflow_runs WHERE tenant_id" in normalized:
+        elif "FROM soc_engine.workflow_runs WHERE tenant_id" in normalized:
             if self._conn.select_row is not None:
                 self.description = [(k,) for k in self._conn.select_row.keys()]
                 self._next_row = tuple(self._conn.select_row.values())
@@ -227,13 +238,13 @@ async def test_repository_save_sets_tenant_context_and_persists_atomically() -> 
     assert first_params == ("tenant-alpha",)
 
     sql_statements = [stmt for stmt, _ in conn.executed]
-    assert any("INSERT INTO public.workflow_runs" in s for s in sql_statements)
-    assert any("INSERT INTO public.alerts" in s for s in sql_statements)
-    assert any("INSERT INTO public.investigation_results" in s for s in sql_statements)
-    assert any("INSERT INTO public.audit_events" in s for s in sql_statements)
+    assert any("INSERT INTO soc_engine.workflow_runs" in s for s in sql_statements)
+    assert any("INSERT INTO soc_engine.alerts" in s for s in sql_statements)
+    assert any("INSERT INTO soc_engine.investigation_results" in s for s in sql_statements)
+    assert any("INSERT INTO soc_engine.audit_events" in s for s in sql_statements)
 
     # Audit event metadata must not contain raw alert payload or secrets
-    audit_calls = [params for stmt, params in conn.executed if "INSERT INTO public.audit_events" in stmt]
+    audit_calls = [params for stmt, params in conn.executed if "INSERT INTO soc_engine.audit_events" in stmt]
     assert len(audit_calls) == 1
     audit_params = audit_calls[0]
     audit_metadata_jsonb = audit_params[-1]
@@ -244,7 +255,7 @@ async def test_repository_save_sets_tenant_context_and_persists_atomically() -> 
 async def test_repository_rolls_back_and_sanitizes_psycopg_error() -> None:
     """A mid-transaction psycopg error rolls back and raises sanitized PersistenceError."""
     conn = _FakeConnection(
-        fail_on_substring="INSERT INTO public.investigation_results",
+        fail_on_substring="INSERT INTO soc_engine.investigation_results",
         fail_exception=psycopg.OperationalError("postgresql://user:secret@host/db connection lost"),
     )
     repo = PostgresWorkflowRepository(_FakePool(conn))  # type: ignore[arg-type]
@@ -267,7 +278,7 @@ async def test_repository_rolls_back_and_sanitizes_psycopg_error() -> None:
 async def test_repository_maps_unique_violation_to_duplicate_request_error() -> None:
     """UniqueViolation on (tenant_id, request_id) raises DuplicateRequestError."""
     conn = _FakeConnection(
-        fail_on_substring="INSERT INTO public.workflow_runs",
+        fail_on_substring="INSERT INTO soc_engine.workflow_runs",
         fail_exception=psycopg.errors.UniqueViolation("duplicate key value violates unique constraint"),
     )
     repo = PostgresWorkflowRepository(_FakePool(conn))  # type: ignore[arg-type]
@@ -385,22 +396,22 @@ async def test_repository_save_all_five_specialists_and_approval_constraints() -
     assert conn.committed is True
     sql_statements = [stmt for stmt, _ in conn.executed]
     expected_tables = [
-        "INSERT INTO public.workflow_runs",
-        "INSERT INTO public.alerts",
-        "INSERT INTO public.investigation_results",
-        "INSERT INTO public.threat_intel_results",
-        "INSERT INTO public.incident_response_recommendations",
-        "INSERT INTO public.detection_recommendations",
-        "INSERT INTO public.governance_assessments",
-        "INSERT INTO public.audit_events",
+        "INSERT INTO soc_engine.workflow_runs",
+        "INSERT INTO soc_engine.alerts",
+        "INSERT INTO soc_engine.investigation_results",
+        "INSERT INTO soc_engine.threat_intel_results",
+        "INSERT INTO soc_engine.incident_response_recommendations",
+        "INSERT INTO soc_engine.detection_recommendations",
+        "INSERT INTO soc_engine.governance_assessments",
+        "INSERT INTO soc_engine.audit_events",
     ]
     for table_stmt in expected_tables:
         assert any(table_stmt in s for s in sql_statements), f"Missing insert for {table_stmt}"
 
     for approval_table in (
-        "INSERT INTO public.incident_response_recommendations",
-        "INSERT INTO public.detection_recommendations",
-        "INSERT INTO public.governance_assessments",
+        "INSERT INTO soc_engine.incident_response_recommendations",
+        "INSERT INTO soc_engine.detection_recommendations",
+        "INSERT INTO soc_engine.governance_assessments",
     ):
         matching = [params for stmt, params in conn.executed if approval_table in stmt]
         assert len(matching) == 1
@@ -431,11 +442,11 @@ async def test_record_audit_event_sets_tenant_context_returns_id_and_sanitizes_e
         "SELECT set_config('app.current_tenant_id', %s, true)",
         ("tenant-audit-1",),
     )
-    assert "INSERT INTO public.audit_events" in conn.executed[1][0]
+    assert "INSERT INTO soc_engine.audit_events" in conn.executed[1][0]
 
     # psycopg.Error -> sanitized PersistenceError
     err_conn = _FakeConnection(
-        fail_on_substring="INSERT INTO public.audit_events",
+        fail_on_substring="INSERT INTO soc_engine.audit_events",
         fail_exception=psycopg.OperationalError("postgresql://user:secret-pw@host/db down"),
     )
     err_repo = PostgresWorkflowRepository(_FakePool(err_conn))  # type: ignore[arg-type]
@@ -453,7 +464,7 @@ async def test_record_audit_event_sets_tenant_context_returns_id_and_sanitizes_e
 
     # Unexpected Exception -> sanitized PersistenceError
     unexpected_conn = _FakeConnection(
-        fail_on_substring="INSERT INTO public.audit_events",
+        fail_on_substring="INSERT INTO soc_engine.audit_events",
         fail_exception=RuntimeError("internal secret detail"),
     )
     unexpected_repo = PostgresWorkflowRepository(_FakePool(unexpected_conn))  # type: ignore[arg-type]
@@ -476,7 +487,7 @@ async def test_get_workflow_run_sanitizes_psycopg_and_unexpected_errors() -> Non
     user_context = _sample_user_context("tenant-lookup-err")
 
     db_err_conn = _FakeConnection(
-        fail_on_substring="FROM public.workflow_runs",
+        fail_on_substring="FROM soc_engine.workflow_runs",
         fail_exception=psycopg.OperationalError("postgresql://user:secret-pw@host/db timeout"),
     )
     with pytest.raises(PersistenceError) as exc_info:
@@ -488,7 +499,7 @@ async def test_get_workflow_run_sanitizes_psycopg_and_unexpected_errors() -> Non
     assert "secret-pw" not in str(exc_info.value)
 
     unexpected_conn = _FakeConnection(
-        fail_on_substring="FROM public.workflow_runs",
+        fail_on_substring="FROM soc_engine.workflow_runs",
         fail_exception=RuntimeError("unexpected internal secret"),
     )
     with pytest.raises(PersistenceError) as exc_info2:
@@ -517,6 +528,9 @@ def test_lifespan_configures_pool_with_prepare_threshold_none(monkeypatch: pytes
 
         async def close(self) -> None:
             captured["closed"] = True
+
+        def connection(self) -> _FakeConnectionCM:
+            return _FakeConnectionCM(_FakeConnection())
 
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
@@ -573,7 +587,7 @@ def test_lifespan_leaves_repository_none_without_database_url(monkeypatch: pytes
     """In non-production environments without database_url, lifespan leaves repository=None."""
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "")
     get_settings.cache_clear()
 
     try:
@@ -636,7 +650,7 @@ def test_execute_workflow_maps_duplicate_request_to_409(monkeypatch: pytest.Monk
     """DuplicateRequestError from repository returns sanitized HTTP 409 Conflict."""
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "")
     get_settings.cache_clear()
 
     class _DuplicateRepo:
@@ -665,7 +679,7 @@ def test_execute_workflow_maps_persistence_error_to_503(monkeypatch: pytest.Monk
     """PersistenceError from repository returns sanitized HTTP 503 Service Unavailable."""
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "")
     get_settings.cache_clear()
 
     class _FailingRepo:
@@ -694,7 +708,7 @@ def test_execute_workflow_persists_with_verified_tenant_and_jti(monkeypatch: pyt
     """Successful FastAPI workflow execution persists with verified JWT tenant_id and jti."""
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "")
     get_settings.cache_clear()
 
     recorded_calls: list[dict[str, Any]] = []
@@ -735,5 +749,298 @@ def test_execute_workflow_persists_with_verified_tenant_and_jti(monkeypatch: pyt
             assert recorded_calls[0]["tenant_id"] == "tenant-alpha"
             assert recorded_calls[0]["user_id"] == "analyst-1"
             assert recorded_calls[0]["jti"] == "jti-persist-001"
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_repository_workflow_run_exists_tenant_scoped_and_sanitizes_errors() -> None:
+    """workflow_run_exists sets transaction-local tenant context, checks tenant+request, and sanitizes errors."""
+    user_context = _sample_user_context("tenant-alpha")
+
+    hit_conn = _FakeConnection(select_row={"exists": 1})
+    hit_repo = PostgresWorkflowRepository(_FakePool(hit_conn))  # type: ignore[arg-type]
+    assert await hit_repo.workflow_run_exists(user_context=user_context, request_id="req-dup-check") is True
+    assert hit_conn.executed[0] == ("SELECT set_config('app.current_tenant_id', %s, true)", ("tenant-alpha",))
+    assert hit_conn.executed[1][1] == ("tenant-alpha", "req-dup-check")
+
+    miss_conn = _FakeConnection(select_row=None)
+    miss_repo = PostgresWorkflowRepository(_FakePool(miss_conn))  # type: ignore[arg-type]
+    assert await miss_repo.workflow_run_exists(user_context=user_context, request_id="req-dup-check") is False
+
+    err_conn = _FakeConnection(
+        fail_on_substring="FROM soc_engine.workflow_runs",
+        fail_exception=psycopg.OperationalError("postgresql://user:secret-pw@host/db down"),
+    )
+    with pytest.raises(PersistenceError) as exc_info:
+        await PostgresWorkflowRepository(_FakePool(err_conn)).workflow_run_exists(  # type: ignore[arg-type]
+            user_context=user_context,
+            request_id="req-err",
+        )
+    assert exc_info.value.__cause__ is None
+    assert "secret-pw" not in str(exc_info.value)
+
+
+def test_execute_workflow_rejects_duplicate_before_workflow_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Precheck detects duplicate (tenant_id, request_id) and returns 409 without invoking workflow."""
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+
+    class _TrackingWorkflow(_StubWorkflow):
+        def __init__(self) -> None:
+            self.called = False
+
+        async def ainvoke(self, initial_state: dict[str, Any]) -> dict[str, Any]:
+            self.called = True
+            return await super().ainvoke(initial_state)
+
+    class _PrecheckHitRepo:
+        async def workflow_run_exists(
+            self, *, user_context: TrustedUserContext, request_id: str
+        ) -> bool:
+            return True
+
+        async def save_workflow_execution(self, **kwargs: Any) -> UUID:
+            raise AssertionError("save_workflow_execution should not be called on precheck hit")
+
+    workflow = _TrackingWorkflow()
+    try:
+        test_app = create_app()
+        with TestClient(test_app) as client:
+            test_app.state.workflow = workflow
+            test_app.state.repository = _PrecheckHitRepo()
+            headers = _make_auth_headers(get_settings())
+            payload = _sample_request("req-dup-precheck-1").model_dump(mode="json")
+
+            resp = client.post("/api/v1/workflows/execute", json=payload, headers=headers)
+            assert resp.status_code == 409
+            assert resp.json()["error"] == "conflict"
+            assert workflow.called is False
+    finally:
+        get_settings.cache_clear()
+
+
+def test_execute_workflow_duplicate_precheck_isolates_tenants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An existing request_id in tenant-alpha does not block tenant-beta from using the same request_id."""
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+
+    existing_keys = {("tenant-alpha", "shared-req-1")}
+
+    class _TenantScopedRepo:
+        async def workflow_run_exists(
+            self, *, user_context: TrustedUserContext, request_id: str
+        ) -> bool:
+            return (user_context.tenant_id, request_id) in existing_keys
+
+        async def save_workflow_execution(
+            self,
+            *,
+            user_context: TrustedUserContext,
+            request: WorkflowExecutionRequest,
+            response: WorkflowExecutionResponse,
+            jti: str | None = None,
+        ) -> UUID:
+            existing_keys.add((user_context.tenant_id, response.request_id))
+            return uuid4()
+
+    try:
+        test_app = create_app()
+        with TestClient(test_app) as client:
+            test_app.state.workflow = _StubWorkflow()
+            test_app.state.repository = _TenantScopedRepo()
+            settings = get_settings()
+            now = int(time.time())
+            beta_token = jwt.encode(
+                {
+                    "sub": "analyst-beta",
+                    "role": UserRole.SOC_ANALYST.value,
+                    "tenant_id": "tenant-beta",
+                    "permissions": ["soc_investigation"],
+                    "iss": settings.jwt_issuer,
+                    "aud": settings.jwt_audience,
+                    "iat": now,
+                    "exp": now + 120,
+                    "jti": "jti-beta-1",
+                },
+                settings.api_secret.get_secret_value(),  # type: ignore[union-attr]
+                algorithm="HS256",
+            )
+            payload = _sample_request("shared-req-1").model_dump(mode="json")
+
+            resp = client.post(
+                "/api/v1/workflows/execute",
+                json=payload,
+                headers={"Authorization": f"Bearer {beta_token}", "X-Request-ID": "shared-req-1"},
+            )
+            assert resp.status_code == 200
+            assert ("tenant-beta", "shared-req-1") in existing_keys
+    finally:
+        get_settings.cache_clear()
+
+
+def test_execute_workflow_precheck_db_error_returns_safe_503_without_invoking_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Database failure during precheck returns sanitized 503 and does not invoke workflow."""
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+
+    class _TrackingWorkflow(_StubWorkflow):
+        def __init__(self) -> None:
+            self.called = False
+
+        async def ainvoke(self, initial_state: dict[str, Any]) -> dict[str, Any]:
+            self.called = True
+            return await super().ainvoke(initial_state)
+
+    class _PrecheckFailRepo:
+        async def workflow_run_exists(
+            self, *, user_context: TrustedUserContext, request_id: str
+        ) -> bool:
+            raise PersistenceError("Database query failed.")
+
+    workflow = _TrackingWorkflow()
+    try:
+        test_app = create_app()
+        with TestClient(test_app) as client:
+            test_app.state.workflow = workflow
+            test_app.state.repository = _PrecheckFailRepo()
+            headers = _make_auth_headers(get_settings())
+            payload = _sample_request("req-precheck-err-1").model_dump(mode="json")
+
+            resp = client.post("/api/v1/workflows/execute", json=payload, headers=headers)
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["error"] == "service_unavailable"
+            assert "postgresql://" not in resp.text
+            assert workflow.called is False
+    finally:
+        get_settings.cache_clear()
+
+
+def test_execute_workflow_concurrent_duplicate_protected_by_unique_constraint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If precheck misses due to a race, UniqueViolation during save still returns 409."""
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+
+    class _RaceRepo:
+        async def workflow_run_exists(
+            self, *, user_context: TrustedUserContext, request_id: str
+        ) -> bool:
+            return False
+
+        async def save_workflow_execution(self, **kwargs: Any) -> UUID:
+            raise DuplicateRequestError("A workflow with this request_id already exists.")
+
+    try:
+        test_app = create_app()
+        with TestClient(test_app) as client:
+            test_app.state.workflow = _StubWorkflow()
+            test_app.state.repository = _RaceRepo()
+            headers = _make_auth_headers(get_settings())
+            payload = _sample_request("req-race-1").model_dump(mode="json")
+
+            resp = client.post("/api/v1/workflows/execute", json=payload, headers=headers)
+            assert resp.status_code == 409
+            assert resp.json()["error"] == "conflict"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_health_with_healthy_database_pool_returns_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When persistence is configured and healthy, /health executes SELECT 1 and returns 200."""
+    conn = _FakeConnection()
+
+    class _HealthyPool:
+        def __init__(self, conninfo: str, **kwargs: Any) -> None:
+            pass
+
+        async def open(self, wait: bool = True, timeout: float = 30.0) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        def connection(self) -> _FakeConnectionCM:
+            return _FakeConnectionCM(conn)
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://kryptrion:secret-db-pw@db.example.local:5432/postgres")
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.main.AsyncConnectionPool", _HealthyPool)
+
+    try:
+        test_app = create_app()
+        with TestClient(test_app) as client:
+            resp = client.get("/health")
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "ok"
+            assert "secret-db-pw" not in resp.text
+            assert any(sql == "SELECT 1" for sql, _ in conn.executed)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_health_with_failing_or_missing_database_pool_returns_503_without_leaking_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When persistence is configured and DB connectivity fails, /health returns sanitized 503."""
+    conn = _FakeConnection(
+        fail_on_substring="SELECT 1",
+        fail_exception=psycopg.OperationalError("postgresql://kryptrion:secret-db-pw@db.example.local/postgres down"),
+    )
+
+    class _FailingHealthPool:
+        def __init__(self, conninfo: str, **kwargs: Any) -> None:
+            pass
+
+        async def open(self, wait: bool = True, timeout: float = 30.0) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        def connection(self) -> _FakeConnectionCM:
+            return _FakeConnectionCM(conn)
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("API_SECRET", "test-secret-key-at-least-32-bytes!!")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://kryptrion:secret-db-pw@db.example.local:5432/postgres")
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.main.AsyncConnectionPool", _FailingHealthPool)
+
+    try:
+        test_app = create_app()
+        with TestClient(test_app) as client:
+            resp = client.get("/health")
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["error"] == "service_unavailable"
+            assert "secret-db-pw" not in resp.text
+            assert "db.example.local" not in resp.text
+
+            # Also verify missing repository when persistence is configured returns 503
+            test_app.state.repository = None
+            resp2 = client.get("/health")
+            assert resp2.status_code == 503
+            assert resp2.json()["error"] == "service_unavailable"
     finally:
         get_settings.cache_clear()

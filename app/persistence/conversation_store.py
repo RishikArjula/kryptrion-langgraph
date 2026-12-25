@@ -49,6 +49,17 @@ class WorkflowRepository(Protocol):
     ) -> UUID:
         """Record an append-only tenant-scoped audit event."""
 
+    async def workflow_run_exists(
+        self,
+        *,
+        user_context: TrustedUserContext,
+        request_id: str,
+    ) -> bool:
+        """Check whether (tenant_id, request_id) already exists for the verified tenant."""
+
+    async def check_connectivity(self) -> None:
+        """Verify lightweight read-only database connectivity."""
+
     async def get_workflow_run(
         self,
         *,
@@ -97,7 +108,7 @@ class PostgresWorkflowRepository:
 
                     cursor = await conn.execute(
                         """
-                        INSERT INTO public.workflow_runs (
+                        INSERT INTO soc_engine.workflow_runs (
                             request_id,
                             tenant_id,
                             user_id,
@@ -136,7 +147,7 @@ class PostgresWorkflowRepository:
                         alert = request.alert
                         await conn.execute(
                             """
-                            INSERT INTO public.alerts (
+                            INSERT INTO soc_engine.alerts (
                                 tenant_id,
                                 workflow_run_id,
                                 external_alert_id,
@@ -166,7 +177,7 @@ class PostgresWorkflowRepository:
                         inv = response.investigation
                         await conn.execute(
                             """
-                            INSERT INTO public.investigation_results (
+                            INSERT INTO soc_engine.investigation_results (
                                 tenant_id,
                                 workflow_run_id,
                                 external_alert_id,
@@ -198,7 +209,7 @@ class PostgresWorkflowRepository:
                         ti = response.threat_intelligence
                         await conn.execute(
                             """
-                            INSERT INTO public.threat_intel_results (
+                            INSERT INTO soc_engine.threat_intel_results (
                                 tenant_id,
                                 workflow_run_id,
                                 sources,
@@ -220,7 +231,7 @@ class PostgresWorkflowRepository:
                         ir = response.incident_response
                         await conn.execute(
                             """
-                            INSERT INTO public.incident_response_recommendations (
+                            INSERT INTO soc_engine.incident_response_recommendations (
                                 tenant_id,
                                 workflow_run_id,
                                 related_alert_id,
@@ -246,7 +257,7 @@ class PostgresWorkflowRepository:
                         det = response.detection_engineering
                         await conn.execute(
                             """
-                            INSERT INTO public.detection_recommendations (
+                            INSERT INTO soc_engine.detection_recommendations (
                                 tenant_id,
                                 workflow_run_id,
                                 related_alert_id,
@@ -270,7 +281,7 @@ class PostgresWorkflowRepository:
                         gov = response.security_governance
                         await conn.execute(
                             """
-                            INSERT INTO public.governance_assessments (
+                            INSERT INTO soc_engine.governance_assessments (
                                 tenant_id,
                                 workflow_run_id,
                                 assessment_scope,
@@ -300,7 +311,7 @@ class PostgresWorkflowRepository:
                     }
                     await conn.execute(
                         """
-                        INSERT INTO public.audit_events (
+                        INSERT INTO soc_engine.audit_events (
                             tenant_id,
                             request_id,
                             user_id,
@@ -369,7 +380,7 @@ class PostgresWorkflowRepository:
                     await self._set_tenant_context(conn, tenant_id)
                     cursor = await conn.execute(
                         """
-                        INSERT INTO public.audit_events (
+                        INSERT INTO soc_engine.audit_events (
                             tenant_id,
                             request_id,
                             user_id,
@@ -444,7 +455,7 @@ class PostgresWorkflowRepository:
                             errors,
                             created_at,
                             updated_at
-                        FROM public.workflow_runs
+                        FROM soc_engine.workflow_runs
                         WHERE tenant_id = %s AND request_id = %s
                         """,
                         (tenant_id, request_id),
@@ -471,3 +482,65 @@ class PostgresWorkflowRepository:
                 type(exc).__name__,
             )
             raise PersistenceError("Database query failed.") from None
+
+    async def workflow_run_exists(
+        self,
+        *,
+        user_context: TrustedUserContext,
+        request_id: str,
+    ) -> bool:
+        """Check whether (tenant_id, request_id) already exists for the verified tenant."""
+        tenant_id = user_context.tenant_id
+        try:
+            async with self._pool.connection() as conn:
+                async with conn.transaction():
+                    await self._set_tenant_context(conn, tenant_id)
+                    cursor = await conn.execute(
+                        """
+                        SELECT 1
+                        FROM soc_engine.workflow_runs
+                        WHERE tenant_id = %s AND request_id = %s
+                        LIMIT 1
+                        """,
+                        (tenant_id, request_id),
+                    )
+                    row = await cursor.fetchone()
+                    return row is not None
+        except PersistenceError:
+            raise
+        except psycopg.Error as exc:
+            logger.error(
+                "Duplicate request precheck failed | request_id=%s error_type=%s sqlstate=%s",
+                request_id,
+                type(exc).__name__,
+                getattr(exc, "sqlstate", None),
+            )
+            raise PersistenceError("Database query failed.") from None
+        except Exception as exc:
+            logger.error(
+                "Unexpected duplicate request precheck failure | request_id=%s error_type=%s",
+                request_id,
+                type(exc).__name__,
+            )
+            raise PersistenceError("Database query failed.") from None
+
+    async def check_connectivity(self) -> None:
+        """Execute a lightweight read-only connectivity check against the pool."""
+        try:
+            async with self._pool.connection() as conn:
+                await conn.execute("SELECT 1")
+        except PersistenceError:
+            raise
+        except psycopg.Error as exc:
+            logger.error(
+                "Database readiness check failed | error_type=%s sqlstate=%s",
+                type(exc).__name__,
+                getattr(exc, "sqlstate", None),
+            )
+            raise PersistenceError("Database connectivity check failed.") from None
+        except Exception as exc:
+            logger.error(
+                "Unexpected database readiness check failure | error_type=%s",
+                type(exc).__name__,
+            )
+            raise PersistenceError("Database connectivity check failed.") from None

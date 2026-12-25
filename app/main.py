@@ -73,10 +73,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application instance."""
     settings = get_settings()
+    is_production = settings.app_env == "production"
     application = FastAPI(
         title=settings.app_name,
         version="0.1.0",
         lifespan=lifespan,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
     )
 
     @application.middleware("http")
@@ -93,3 +97,26 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+
+
+def main() -> None:
+    """Run Uvicorn with SelectorEventLoop on Windows for psycopg async compatibility."""
+    import asyncio
+    import sys
+    import uvicorn
+
+    settings = get_settings()
+    config = uvicorn.Config(
+        "app.main:app",
+        host=settings.api_host,
+        port=settings.api_port,
+    )
+    server = uvicorn.Server(config)
+    if sys.platform == "win32":
+        asyncio.run(server.serve(), loop_factory=asyncio.SelectorEventLoop)
+    else:
+        server.run()
+
+
+if __name__ == "__main__":
+    main()

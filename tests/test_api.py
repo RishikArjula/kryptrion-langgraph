@@ -27,6 +27,19 @@ from app.schemas import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_offline_api_settings(monkeypatch: pytest.MonkeyPatch):
+    """Ensure offline API tests never pick up a live DATABASE_URL from .env."""
+    from app.config import get_settings
+
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
 def _sample_alert() -> AlertPayload:
     return AlertPayload(
         alert_id="ALT-API-1",
@@ -952,3 +965,125 @@ def test_http_exception_never_exposes_arbitrary_detail(monkeypatch) -> None:
         assert err418.error == "http_418"
         assert err418.message == "Request could not be processed."
         assert err418.request_id == "corr-sec-418"
+
+
+def test_production_disables_interactive_api_docs_while_development_keeps_them(monkeypatch) -> None:
+    """Swagger UI, ReDoc, and OpenAPI schema are disabled in production and enabled in development."""
+    from fastapi.testclient import TestClient
+
+    import app.main as main_mod
+    from app.config import get_settings
+
+    class _NoopConn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def execute(self, sql: str, params=None) -> None:
+            return None
+
+    class _NoopPool:
+        def __init__(self, conninfo: str, **kwargs) -> None:
+            pass
+
+        async def open(self, wait: bool = True, timeout: float = 30.0) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        def connection(self):
+            return _NoopConn()
+
+    monkeypatch.setattr(main_mod, "build_workflow", lambda: _FakeWorkflow())
+    monkeypatch.setattr(main_mod, "AsyncConnectionPool", _NoopPool)
+
+    # Production: /docs, /redoc, /openapi.json disabled (404), /health still 200
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("API_SECRET", "prod-secret-value-at-least-32-bytes")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_placeholder_groq_key_123")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://kryptrion:test-pw@db.example.local:5432/postgres")
+    monkeypatch.setenv("DATABASE_SSL_MODE", "require")
+    get_settings.cache_clear()
+
+    try:
+        prod_app = main_mod.create_app()
+        with TestClient(prod_app) as client:
+            assert client.get("/health").status_code == 200
+            for doc_path in ("/docs", "/redoc", "/openapi.json"):
+                assert client.get(doc_path).status_code == 404
+    finally:
+        get_settings.cache_clear()
+
+    # Development: /docs, /redoc, /openapi.json remain available (200)
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+
+    try:
+        dev_app = main_mod.create_app()
+        with TestClient(dev_app) as client:
+            assert client.get("/health").status_code == 200
+            for doc_path in ("/docs", "/redoc", "/openapi.json"):
+                assert client.get(doc_path).status_code == 200
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("platform_name,expect_selector", [("win32", True), ("linux", False)])
+def test_main_entrypoint_selects_selector_loop_on_windows_only(
+    monkeypatch,
+    platform_name: str,
+    expect_selector: bool,
+) -> None:
+    """main() uses asyncio.run(..., loop_factory=SelectorEventLoop) on win32 and server.run() otherwise."""
+    import asyncio
+    import sys
+    import uvicorn
+
+    import app.main as main_mod
+    from app.config import get_settings
+
+    recorded: dict[str, object] = {}
+
+    class _FakeServer:
+        def __init__(self, config) -> None:
+            recorded["config"] = config
+
+        async def serve(self) -> None:
+            recorded["served_async"] = True
+
+        def run(self) -> None:
+            recorded["ran_sync"] = True
+
+    def _fake_asyncio_run(coro, *, loop_factory=None) -> None:
+        recorded["loop_factory"] = loop_factory
+        coro.close()
+        recorded["asyncio_run_called"] = True
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("API_HOST", "127.0.0.1")
+    monkeypatch.setenv("API_PORT", "8123")
+    get_settings.cache_clear()
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(uvicorn, "Server", _FakeServer)
+    monkeypatch.setattr(asyncio, "run", _fake_asyncio_run)
+
+    try:
+        main_mod.main()
+        config = recorded["config"]
+        assert config.app == "app.main:app"
+        assert config.host == "127.0.0.1"
+        assert config.port == 8123
+        if expect_selector:
+            assert recorded.get("asyncio_run_called") is True
+            assert recorded.get("loop_factory") is asyncio.SelectorEventLoop
+            assert "ran_sync" not in recorded
+        else:
+            assert recorded.get("ran_sync") is True
+            assert "asyncio_run_called" not in recorded
+    finally:
+        get_settings.cache_clear()

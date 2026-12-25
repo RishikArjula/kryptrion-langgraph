@@ -32,7 +32,7 @@ Current implementation boundaries:
 - **LLM provider:** Groq (`langchain-groq`, default `openai/gpt-oss-20b` via `GROQ_API_KEY` and `GROQ_MODEL`) with backward-compatible Google Gemini support (`langchain-google-genai`, `GEMINI_API_KEY` and `GEMINI_MODEL`, default `gemini-2.5-flash`).
 - **Threat Intelligence:** Internal-only analysis of validated alert data (`LookupStatus.INTERNAL_ONLY`, `ReputationVerdict.UNAVAILABLE`). No VirusTotal, AbuseIPDB, or outbound threat-intelligence HTTP requests exist.
 - **Human-in-the-loop:** Sensitive recommendations (Incident Response, Detection Engineering, Security Governance) always set `requires_human_approval=True` and `execution_status="recommended"` at both the Pydantic schema layer and the PostgreSQL `CHECK` constraint layer (`migrations/001_initial_schema.sql`). No automatic containment or rule deployment is executed.
-- **Persistence:** Async PostgreSQL persistence (`app/persistence/conversation_store.py`) using `psycopg` `AsyncConnectionPool` (`prepare_threshold=None`) persists `workflow_runs`, `alerts`, specialist outputs, and append-only `audit_events` in one atomic transaction scoped by transaction-local `app.current_tenant_id` (`SELECT set_config('app.current_tenant_id', %s, true)`). SQL migrations (`migrations/001_initial_schema.sql`, `migrations/002_rls_and_roles.sql`) define `ENABLE` + `FORCE ROW LEVEL SECURITY`, composite `(tenant_id, workflow_run_id)` foreign keys, and the least-privilege non-owner `kryptrion_engine_runtime` role (`SELECT, INSERT` only; `NOBYPASSRLS`). Live Supabase migration execution, real DB RLS validation, and LangGraph checkpointing remain deferred.
+- **Persistence:** Async PostgreSQL persistence (`app/persistence/conversation_store.py`) using `psycopg` `AsyncConnectionPool` (`prepare_threshold=None`) persists `workflow_runs`, `alerts`, specialist outputs, and append-only `audit_events` in the dedicated `soc_engine` schema (isolated from `public` and `rag`) in one atomic transaction scoped by transaction-local `app.current_tenant_id` (`SELECT set_config('app.current_tenant_id', %s, true)`). SQL migrations (`migrations/001_initial_schema.sql`, `migrations/002_rls_and_roles.sql`) define `ENABLE` + `FORCE ROW LEVEL SECURITY`, composite `(tenant_id, workflow_run_id)` foreign keys, explicit `PUBLIC`/`anon`/`authenticated` denial on `soc_engine`, and the least-privilege non-owner `kryptrion_engine_runtime` role (`SELECT, INSERT` only; `NOBYPASSRLS`). Live Supabase migration execution, real DB RLS validation, and LangGraph checkpointing remain deferred.
 
 ---
 
@@ -52,7 +52,9 @@ Operational health check. Does not require authentication and never exposes secr
 }
 ```
 
-- `status` is `"ok"` when `app.state.workflow` is compiled and ready, or `"degraded"` otherwise.
+- `status` is `"ok"` when `app.state.workflow` is compiled and ready (or `"degraded"` if unavailable).
+- **Database readiness:** When persistence is configured (`DATABASE_URL`, `db_pool`, or `repository` present), `/health` executes a lightweight read-only `SELECT 1` connectivity check. If connectivity fails or the repository is unavailable, `/health` returns **HTTP `503 Service Unavailable`** (`ErrorResponse`) without exposing database credentials, connection details, SQL errors, or tenant information. In non-production environments without persistence configured, `/health` returns `200 OK` without a database check.
+- **Production docs:** When `APP_ENV=production`, interactive API docs (`/docs`, `/redoc`, and `/openapi.json`) are disabled (`404 Not Found`).
 - Returns `X-Request-ID` response header.
 
 ---
@@ -100,7 +102,7 @@ Executes the compiled LangGraph SOC workflow for an authenticated, authorized re
 | `security_engineer` | `investigate`, `threat_intelligence`, `detect` |
 | `super_admin` | `investigate`, `threat_intelligence`, `response_recommendations`, `detect`, `governance` |
 
-If `permissions` in the JWT contains explicit `WorkflowAction` names, those restrict the user's allowed actions via set intersection; `permissions` can never expand access beyond `ROLE_ALLOWED_ACTIONS`.
+If `permissions` in the JWT contains explicit `WorkflowAction` names, those restrict the user's allowed actions via set intersection; `permissions` can never expand access beyond `ROLE_ALLOWED_ACTIONS`. **Important:** An empty `permissions` array (`[]`) or unknown permission names **do not deny all actions** — they leave the role's full `ROLE_ALLOWED_ACTIONS` set available. Express should issue explicit least-privilege `WorkflowAction` names in `permissions` whenever narrower scoping is desired.
 
 #### Example Request
 
@@ -197,7 +199,17 @@ All HTTP errors return `ErrorResponse` (`extra="forbid"`) and the `X-Request-ID`
 | `409` | `conflict` | Duplicate `(tenant_id, request_id)` conflict in `workflow_runs` | `X-Request-ID` |
 | `422` | `validation_error` | Pydantic request validation failure | `X-Request-ID` |
 | `500` | `internal_server_error` | Unexpected engine failure or invalid workflow output | `X-Request-ID` |
-| `503` | `service_unavailable` | Workflow graph unavailable, missing LLM configuration, or persistence service failure | `X-Request-ID` |
+| `503` | `service_unavailable` | Workflow graph unavailable, missing LLM configuration, or persistence/health DB failure | `X-Request-ID` |
+
+### Request IDs, Duplicate Protection, and Safe Retry Behavior
+
+- **Tenant-scoped uniqueness:** `request_id` (`^[A-Za-z0-9._:-]{1,128}$`) is unique per `tenant_id` (`uq_workflow_runs_tenant_request`).
+- **Pre-execution check & concurrency safeguard:** Before invoking the LangGraph workflow, FastAPI performs a tenant-scoped `workflow_run_exists` check (`SELECT 1` with transaction-local `app.current_tenant_id`) and rejects known duplicates with **HTTP `409 Conflict`**. The database unique constraint remains the authoritative concurrency safeguard: a concurrent duplicate request that passes the precheck simultaneously can still execute workflow work before the database constraint rejects one request with `409` (exactly-once workflow execution is **not** guaranteed).
+- **Safe retry rules for Express:**
+  - `400` / `403` / `422`: Do **not** retry (client/policy/validation error).
+  - `401`: Do **not** blindly retry; verify `API_SECRET`, `iss`/`aud`, and clock skew.
+  - `409 Conflict`: Do **not** retry with the same `request_id` (the `(tenant_id, request_id)` run already exists or committed concurrently). Mint a new `request_id` only for a genuinely new workflow request.
+  - `503 Service Unavailable` / network timeout: Safe to retry with exponential backoff using the **same `request_id`** (protected by `409` if the prior attempt actually committed) and a **freshly minted JWT** if the original token is near expiration.
 
 ---
 
@@ -342,10 +354,11 @@ export async function forwardWorkflowToAiEngine({
    ```powershell
    .\.venv\Scripts\pytest.exe -v
    ```
-5. **Start FastAPI with Uvicorn:**
+5. **Start FastAPI with Uvicorn (Windows):**
    ```powershell
-   .\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
+   .\.venv\Scripts\python.exe -m app.main
    ```
+   *(Uses `SelectorEventLoop` on Windows for `psycopg` async compatibility. On Linux / Cloud Run, use standard `uvicorn app.main:app --host 0.0.0.0 --port 8000`.)*
 6. **Verify health check:**
    ```powershell
    Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -Method Get
@@ -370,4 +383,19 @@ export async function forwardWorkflowToAiEngine({
        -ContentType "application/json" `
        -Body $body
    ```
-8. **Production requirements:** Set `APP_ENV=production`, configure a strong `API_SECRET` (>= 32 bytes) and `DATABASE_URL` (using the non-owner `kryptrion_engine_runtime` role with `SELECT, INSERT` only and `NOBYPASSRLS`; apply `migrations/001_initial_schema.sql` and `migrations/002_rls_and_roles.sql` out-of-band with a privileged owner role), terminate TLS with HTTPS, restrict FastAPI network access to the Express backend only, and keep `GROQ_API_KEY`, `GEMINI_API_KEY`, `DATABASE_URL`, and `API_SECRET` out of client bundles and logs.
+8. **Production requirements:** Set `APP_ENV=production`, configure a strong `API_SECRET` (>= 32 bytes), `DATABASE_URL` (using the non-owner `kryptrion_engine_runtime` role with `SELECT, INSERT` only and `NOBYPASSRLS`; apply `migrations/001_initial_schema.sql` and `migrations/002_rls_and_roles.sql` out-of-band with a privileged owner role), `DATABASE_SSL_MODE` set to `require`, `verify-ca`, or `verify-full` (`disable`/`allow`/`prefer` are rejected), and the active LLM provider API key (`GROQ_API_KEY` or `GEMINI_API_KEY`). In `production`, `/docs`, `/redoc`, and `/openapi.json` are disabled. Terminate TLS with HTTPS, restrict FastAPI network access to the Express backend only, and keep `GROQ_API_KEY`, `GEMINI_API_KEY`, `DATABASE_URL`, and `API_SECRET` out of client bundles and logs.
+
+---
+
+## 7. Deployment & Integration Checklist
+
+**Implemented & offline-tested in this repository:**
+- Five-agent LangGraph workflow + Supervisor + internal-only Threat Intelligence (`app/graph/`, `app/agents/`).
+- HS256 JWT authentication, deterministic `ROLE_ALLOWED_ACTIONS` authorization, centralized `ErrorResponse`, and `X-Request-ID` correlation.
+- Async `psycopg` PostgreSQL persistence + RLS SQL migrations (`app/persistence/`, `migrations/`), pre-execution + DB-unique `409` duplicate protection, `/health` `SELECT 1` readiness, and production startup hardening.
+
+**Outstanding before production launch:**
+- [ ] **Supabase provisioning & live RLS validation:** Provision `kryptrion_engine_runtime` (`NOSUPERUSER NOBYPASSRLS`), execute `001_initial_schema.sql` and `002_rls_and_roles.sql` as the owner role, and run live RLS/constraint verification against Supabase PostgreSQL (not yet executed).
+- [ ] **Express backend implementation:** Implement user auth, tenant-membership verification, HS256 service JWT minting, and `409`/`503` handling in the separate Express repository.
+- [ ] **Live Express-to-FastAPI E2E testing:** Validate end-to-end requests over HTTPS/private network with real JWTs, Groq inference, and Supabase persistence.
+- [ ] **Optional hardening considerations:** Add a tenant-scoped `GET` workflow retrieval endpoint for `409`/timeout recovery if needed by Express, and add JWT `jti` replay protection if single-use tokens are required.

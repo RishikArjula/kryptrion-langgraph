@@ -28,9 +28,39 @@ async def health_check(request: Request) -> HealthResponse:
     """Return service health status without exposing secrets or internal details."""
     settings = get_settings()
     workflow = getattr(request.app.state, "workflow", None)
-    service_status = "ok" if workflow is not None else "degraded"
+    if workflow is None:
+        return HealthResponse(
+            status="degraded",
+            service=settings.app_name,
+            version="0.1.0",
+        )
+
+    db_pool = getattr(request.app.state, "db_pool", None)
+    repository = getattr(request.app.state, "repository", None)
+    persistence_configured = (
+        settings.database_url is not None
+        or db_pool is not None
+        or repository is not None
+    )
+
+    if persistence_configured:
+        check_fn = getattr(repository, "check_connectivity", None)
+        if repository is None or not callable(check_fn):
+            logger.error("Health check failed | reason=persistence_unavailable")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Service is temporarily unavailable.",
+            )
+        try:
+            await check_fn()
+        except PersistenceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Service is temporarily unavailable.",
+            ) from exc
+
     return HealthResponse(
-        status=service_status,
+        status="ok",
         service=settings.app_name,
         version="0.1.0",
     )
@@ -90,6 +120,35 @@ async def execute_workflow(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid workflow request parameters.",
         ) from exc
+
+    repository = getattr(request.app.state, "repository", None)
+    if repository is not None:
+        exists_check = getattr(repository, "workflow_run_exists", None)
+        if callable(exists_check):
+            try:
+                already_exists = await exists_check(
+                    user_context=user_context,
+                    request_id=request_id,
+                )
+            except PersistenceError as exc:
+                logger.error(
+                    "Duplicate request precheck failed | request_id=%s error_type=%s",
+                    request_id,
+                    type(exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Persistence service is temporarily unavailable.",
+                ) from exc
+            if already_exists:
+                logger.warning(
+                    "Duplicate workflow request_id rejected before execution | request_id=%s",
+                    request_id,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A workflow with this request_id already exists.",
+                )
 
     try:
         result = await workflow.ainvoke(initial_state)

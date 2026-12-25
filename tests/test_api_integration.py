@@ -33,6 +33,19 @@ from app.schemas import (
 INTEGRATION_TEST_SECRET = "integration-test-only-hs256-signing-secret-32-bytes"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_offline_integration_settings(monkeypatch: pytest.MonkeyPatch):
+    """Ensure offline integration tests never load a live DATABASE_URL from .env."""
+    from app.config import get_settings
+
+    monkeypatch.setenv("DATABASE_URL", "")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
 def _integration_settings() -> Settings:
     return Settings(
         _env_file=None,

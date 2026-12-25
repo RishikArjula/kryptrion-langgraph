@@ -98,7 +98,7 @@ def test_settings_rejects_invalid_log_level() -> None:
 
 
 def test_settings_production_secret_and_backend_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Production requires api_secret and database_url, and kryptrion_backend_url must be valid HTTP/HTTPS."""
+    """Production requires api_secret, database_url, secure TLS, and active LLM key."""
     # Production without api_secret fails
     with pytest.raises(ValidationError):
         Settings(_env_file=None, app_env="production", api_secret=None)
@@ -118,6 +118,7 @@ def test_settings_production_secret_and_backend_url(monkeypatch: pytest.MonkeyPa
         _env_file=None,
         app_env="production",
         api_secret="prod-secret-value-at-least-32-bytes",
+        groq_api_key="gsk_test_placeholder_groq_key_123",
         database_url="postgresql://kryptrion:test-pw@db.example.local:5432/postgres",
         kryptrion_backend_url="https://api.kryptrion.local:8443",
     )
@@ -147,6 +148,85 @@ def test_settings_production_secret_and_backend_url(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("APP_NAME", "Isolated Test Engine")
     get_settings.cache_clear()
     assert get_settings().app_name == "Isolated Test Engine"
+
+
+@pytest.mark.parametrize("insecure_ssl_mode", ["disable", "allow", "prefer"])
+def test_production_rejects_insecure_database_ssl_mode_without_leaking_dsn(
+    insecure_ssl_mode: str,
+) -> None:
+    """Production rejects non-enforcing database_ssl_mode and never exposes DSN credentials."""
+    secret_dsn = "postgresql://kryptrion:super-secret-db-pw@db.example.local:5432/postgres"
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            app_env="production",
+            api_secret="prod-secret-value-at-least-32-bytes",
+            groq_api_key="gsk_test_placeholder_groq_key_123",
+            database_url=secret_dsn,
+            database_ssl_mode=insecure_ssl_mode,  # type: ignore[arg-type]
+        )
+    assert "super-secret-db-pw" not in str(exc_info.value)
+    assert "db.example.local" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("secure_ssl_mode", ["require", "verify-ca", "verify-full"])
+def test_production_accepts_secure_database_ssl_modes(secure_ssl_mode: str) -> None:
+    """Production accepts TLS-enforcing database_ssl_mode values."""
+    prod = Settings(
+        _env_file=None,
+        app_env="production",
+        api_secret="prod-secret-value-at-least-32-bytes",
+        groq_api_key="gsk_test_placeholder_groq_key_123",
+        database_url="postgresql://kryptrion:test-pw@db.example.local:5432/postgres",
+        database_ssl_mode=secure_ssl_mode,  # type: ignore[arg-type]
+    )
+    assert prod.database_ssl_mode == secure_ssl_mode
+
+
+def test_production_requires_active_llm_provider_key_only() -> None:
+    """Production requires the key for the active LLM provider without requiring inactive keys."""
+    base_kwargs = {
+        "_env_file": None,
+        "app_env": "production",
+        "api_secret": "prod-secret-value-at-least-32-bytes",
+        "database_url": "postgresql://kryptrion:test-pw@db.example.local:5432/postgres",
+    }
+
+    # Groq active: missing/blank groq_api_key fails, gemini_api_key not required
+    with pytest.raises(ValidationError):
+        Settings(**base_kwargs, llm_provider="groq", groq_api_key=None)
+    with pytest.raises(ValidationError):
+        Settings(**base_kwargs, llm_provider="groq", groq_api_key="   ")
+    groq_ok = Settings(
+        **base_kwargs,
+        llm_provider="groq",
+        groq_api_key="gsk_test_placeholder_groq_key_123",
+        gemini_api_key=None,
+    )
+    assert groq_ok.llm_provider == "groq"
+
+    # Gemini active: missing/blank gemini_api_key fails, groq_api_key not required
+    with pytest.raises(ValidationError):
+        Settings(**base_kwargs, llm_provider="gemini", gemini_api_key=None)
+    with pytest.raises(ValidationError):
+        Settings(**base_kwargs, llm_provider="gemini", gemini_api_key="   ")
+    gemini_ok = Settings(
+        **base_kwargs,
+        llm_provider="gemini",
+        gemini_api_key="AIzaSyTestPlaceholderKey123",
+        groq_api_key=None,
+    )
+    assert gemini_ok.llm_provider == "gemini"
+
+    # Development remains backward-compatible with disabled SSL and unset LLM keys
+    dev = Settings(
+        _env_file=None,
+        app_env="development",
+        database_ssl_mode="disable",
+        groq_api_key=None,
+        gemini_api_key=None,
+    )
+    assert dev.app_env == "development"
 
 
 def test_logging_redacts_secrets_and_avoids_duplicate_handlers() -> None:

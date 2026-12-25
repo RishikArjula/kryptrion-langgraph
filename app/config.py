@@ -199,12 +199,29 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def require_api_secret_in_production(self) -> "Settings":
-        """Require API_SECRET and DATABASE_URL to be configured when running in production."""
+        """Require API_SECRET, DATABASE_URL, secure DB TLS, and active LLM key in production."""
         if self.app_env == "production":
             if self.api_secret is None or not self.api_secret.get_secret_value().strip():
                 raise ValueError("api_secret must be set when app_env is 'production'.")
             if self.database_url is None or not self.database_url.get_secret_value().strip():
                 raise ValueError("database_url must be set when app_env is 'production'.")
+            if self.database_ssl_mode not in {"require", "verify-ca", "verify-full"}:
+                raise ValueError(
+                    "database_ssl_mode must be 'require', 'verify-ca', or 'verify-full' "
+                    "when app_env is 'production'."
+                )
+            if self.llm_provider == "groq" and (
+                self.groq_api_key is None or not self.groq_api_key.get_secret_value().strip()
+            ):
+                raise ValueError(
+                    "groq_api_key must be set when app_env is 'production' and llm_provider is 'groq'."
+                )
+            if self.llm_provider == "gemini" and (
+                self.gemini_api_key is None or not self.gemini_api_key.get_secret_value().strip()
+            ):
+                raise ValueError(
+                    "gemini_api_key must be set when app_env is 'production' and llm_provider is 'gemini'."
+                )
         return self
 
 
