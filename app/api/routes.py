@@ -23,6 +23,66 @@ logger = get_logger(__name__)
 router = APIRouter()
 
 
+async def _check_database_readiness(request: Request, settings) -> None:
+    """Verify lightweight database connectivity when persistence is configured."""
+    db_pool = getattr(request.app.state, "db_pool", None)
+    repository = getattr(request.app.state, "repository", None)
+    persistence_configured = (
+        settings.database_url is not None
+        or db_pool is not None
+        or repository is not None
+    )
+
+    if not persistence_configured:
+        return
+
+    check_fn = getattr(repository, "check_connectivity", None)
+    if repository is None or not callable(check_fn):
+        logger.error("Readiness check failed | reason=persistence_unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service is temporarily unavailable.",
+        )
+    try:
+        await check_fn()
+    except PersistenceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service is temporarily unavailable.",
+        ) from exc
+
+
+@router.get("/health/live", response_model=HealthResponse, tags=["health"])
+async def liveness_check() -> HealthResponse:
+    """Return process liveness status without contacting external dependencies."""
+    settings = get_settings()
+    return HealthResponse(
+        status="ok",
+        service=settings.app_name,
+        version="0.1.0",
+    )
+
+
+@router.get("/health/ready", response_model=HealthResponse, tags=["health"])
+async def readiness_check(request: Request) -> HealthResponse:
+    """Return readiness status after verifying workflow initialization and DB connectivity."""
+    settings = get_settings()
+    workflow = getattr(request.app.state, "workflow", None)
+    if workflow is None:
+        logger.error("Readiness check failed | reason=workflow_unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service is temporarily unavailable.",
+        )
+
+    await _check_database_readiness(request, settings)
+    return HealthResponse(
+        status="ok",
+        service=settings.app_name,
+        version="0.1.0",
+    )
+
+
 @router.get("/health", response_model=HealthResponse, tags=["health"])
 async def health_check(request: Request) -> HealthResponse:
     """Return service health status without exposing secrets or internal details."""
@@ -35,30 +95,7 @@ async def health_check(request: Request) -> HealthResponse:
             version="0.1.0",
         )
 
-    db_pool = getattr(request.app.state, "db_pool", None)
-    repository = getattr(request.app.state, "repository", None)
-    persistence_configured = (
-        settings.database_url is not None
-        or db_pool is not None
-        or repository is not None
-    )
-
-    if persistence_configured:
-        check_fn = getattr(repository, "check_connectivity", None)
-        if repository is None or not callable(check_fn):
-            logger.error("Health check failed | reason=persistence_unavailable")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Service is temporarily unavailable.",
-            )
-        try:
-            await check_fn()
-        except PersistenceError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Service is temporarily unavailable.",
-            ) from exc
-
+    await _check_database_readiness(request, settings)
     return HealthResponse(
         status="ok",
         service=settings.app_name,

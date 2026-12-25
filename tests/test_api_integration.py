@@ -426,6 +426,16 @@ def test_lifecycle_health_and_error_security_headers(
         assert h_ok.headers.get("X-Request-ID") == "health-corr-1"
         assert HealthResponse.model_validate(h_ok.json()).status == "ok"
 
+        h_live = client.get("/health/live", headers={"X-Request-ID": "live-corr-1"})
+        assert h_live.status_code == 200
+        assert h_live.headers.get("X-Request-ID") == "live-corr-1"
+        assert HealthResponse.model_validate(h_live.json()).status == "ok"
+
+        h_ready = client.get("/health/ready", headers={"X-Request-ID": "ready-corr-1"})
+        assert h_ready.status_code == 200
+        assert h_ready.headers.get("X-Request-ID") == "ready-corr-1"
+        assert HealthResponse.model_validate(h_ready.json()).status == "ok"
+
         # Expired token -> 401 + WWW-Authenticate: Bearer + X-Request-ID
         expired_token = _mint_token(now=time.time() - 500, ttl=60)
         r_exp = client.post(
@@ -442,10 +452,12 @@ def test_lifecycle_health_and_error_security_headers(
         assert expired_token not in r_exp.text
         assert ErrorResponse.model_validate(r_exp.json()).request_id == "expired-corr-1"
 
-        # Degraded health when workflow is absent
+        # Degraded /health and 503 /health/ready when workflow is absent; /health/live stays 200
         test_app.state.workflow = None
         h_deg = client.get("/health")
         assert h_deg.status_code == 200
         assert HealthResponse.model_validate(h_deg.json()).status == "degraded"
+        assert client.get("/health/live").status_code == 200
+        assert client.get("/health/ready").status_code == 503
 
     assert test_app.state.workflow is None

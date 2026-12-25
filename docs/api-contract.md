@@ -38,9 +38,13 @@ Current implementation boundaries:
 
 ## 2. Endpoints Reference
 
-### 2.1 `GET /health`
+### 2.1 Health & Readiness Endpoints (`GET /health/live`, `GET /health/ready`, `GET /health`)
 
-Operational health check. Does not require authentication and never exposes secrets, configuration values, or internal exceptions.
+Health and readiness endpoints do not require JWT authentication and never expose secrets, configuration values, connection strings, or internal exceptions. All return `X-Request-ID`.
+
+- **`GET /health/live` (Liveness):** Returns `200 OK` (`HealthResponse` with `status: "ok"`) whenever the FastAPI process is running. Never contacts Supabase, Groq, or any external service, making it safe for Render `healthCheckPath` and container liveness probes.
+- **`GET /health/ready` (Readiness / Startup):** Verifies that the LangGraph workflow is initialized and, when persistence is configured (`DATABASE_URL`, `db_pool`, or `repository` present), runs a lightweight read-only `SELECT 1` connectivity check. Returns `200 OK` (`HealthResponse`) when ready, or **HTTP `503 Service Unavailable`** (`ErrorResponse`) if the workflow is uninitialized or database connectivity fails.
+- **`GET /health` (Backward-Compatible Combined Check):** Preserved for existing callers; returns `status: "degraded"` (`200 OK`) if the workflow is uninitialized, runs the `SELECT 1` DB readiness check (`503` on failure) when persistence is configured, and returns `status: "ok"` (`200 OK`) when healthy.
 
 **Response (`200 OK` — `HealthResponse`):**
 
@@ -52,10 +56,7 @@ Operational health check. Does not require authentication and never exposes secr
 }
 ```
 
-- `status` is `"ok"` when `app.state.workflow` is compiled and ready (or `"degraded"` if unavailable).
-- **Database readiness:** When persistence is configured (`DATABASE_URL`, `db_pool`, or `repository` present), `/health` executes a lightweight read-only `SELECT 1` connectivity check. If connectivity fails or the repository is unavailable, `/health` returns **HTTP `503 Service Unavailable`** (`ErrorResponse`) without exposing database credentials, connection details, SQL errors, or tenant information. In non-production environments without persistence configured, `/health` returns `200 OK` without a database check.
 - **Production docs:** When `APP_ENV=production`, interactive API docs (`/docs`, `/redoc`, and `/openapi.json`) are disabled (`404 Not Found`).
-- Returns `X-Request-ID` response header.
 
 ---
 
@@ -358,7 +359,7 @@ export async function forwardWorkflowToAiEngine({
    ```powershell
    .\.venv\Scripts\python.exe -m app.main
    ```
-   *(Uses `SelectorEventLoop` on Windows for `psycopg` async compatibility. On Linux / Cloud Run, use standard `uvicorn app.main:app --host 0.0.0.0 --port 8000`.)*
+   *(Uses `SelectorEventLoop` on Windows for `psycopg` async compatibility. On Linux / Render, use standard `uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8080}"`.)*
 6. **Verify health check:**
    ```powershell
    Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -Method Get

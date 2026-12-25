@@ -1,0 +1,42 @@
+# Render Blueprint for KRYPTRION LangGraph AI Engine (Docker Web Service)
+# Secret values (API_SECRET, DATABASE_URL, GROQ_API_KEY) must be entered in the
+# Render Dashboard or Secret Groups (sync: false) and NEVER committed to Git.
+services:
+  - type: web
+    name: kryptrion-langgraph-engine
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health/live
+    autoDeploy: false
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: DATABASE_SSL_MODE
+        value: require
+      - key: DATABASE_POOL_MIN_SIZE
+        value: "1"
+      - key: DATABASE_POOL_MAX_SIZE
+        value: "5"
+      - key: DATABASE_CONNECT_TIMEOUT_SECONDS
+        value: "10"
+      - key: JWT_ISSUER
+        value: kryptrion-backend
+      - key: JWT_AUDIENCE
+        value: kryptrion-langgraph
+      - key: JWT_MAX_TTL_SECONDS
+        value: "300"
+      - key: JWT_CLOCK_SKEW_SECONDS
+        value: "30"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: API_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

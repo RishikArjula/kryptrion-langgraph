@@ -1087,3 +1087,73 @@ def test_main_entrypoint_selects_selector_loop_on_windows_only(
             assert "asyncio_run_called" not in recorded
     finally:
         get_settings.cache_clear()
+
+
+def test_health_live_and_ready_separation(monkeypatch) -> None:
+    """GET /health/live stays 200 without DB/workflow; GET /health/ready enforces workflow and DB."""
+    from fastapi.testclient import TestClient
+
+    from app.config import get_settings
+    from app.main import create_app
+    from app.persistence.conversation_store import PersistenceError
+    from app.schemas.api import ErrorResponse
+
+    class _ReadyRepo:
+        def __init__(self, should_fail: bool = False) -> None:
+            self.should_fail = should_fail
+            self.calls = 0
+
+        async def check_connectivity(self) -> None:
+            self.calls += 1
+            if self.should_fail:
+                raise PersistenceError("Database connectivity check failed.")
+
+    test_app = create_app()
+    with TestClient(test_app) as client:
+        # Healthy without persistence configured, no JWT required
+        live_ok = client.get("/health/live")
+        assert live_ok.status_code == 200
+        assert HealthResponse.model_validate(live_ok.json()).status == "ok"
+
+        ready_ok = client.get("/health/ready")
+        assert ready_ok.status_code == 200
+        assert HealthResponse.model_validate(ready_ok.json()).status == "ok"
+
+        # Uninitialized workflow -> /health/live still 200, /health/ready returns 503
+        original_wf = test_app.state.workflow
+        test_app.state.workflow = None
+        assert client.get("/health/live").status_code == 200
+        ready_no_wf = client.get("/health/ready")
+        assert ready_no_wf.status_code == 503
+        assert ErrorResponse.model_validate(ready_no_wf.json()).error == "service_unavailable"
+        test_app.state.workflow = original_wf
+
+        # Healthy DB -> /health/ready returns 200
+        healthy_repo = _ReadyRepo(should_fail=False)
+        test_app.state.repository = healthy_repo
+        assert client.get("/health/ready").status_code == 200
+        assert healthy_repo.calls == 1
+
+        # Failing DB -> /health/live still 200 without touching DB, /health/ready returns safe 503
+        failing_repo = _ReadyRepo(should_fail=True)
+        test_app.state.repository = failing_repo
+        monkeypatch.setenv("DATABASE_URL", "postgresql://kryptrion:secret-pw@db.example.local:5432/postgres")
+        get_settings.cache_clear()
+        try:
+            assert client.get("/health/live").status_code == 200
+            assert failing_repo.calls == 0
+
+            ready_fail = client.get("/health/ready")
+            assert ready_fail.status_code == 503
+            err = ErrorResponse.model_validate(ready_fail.json())
+            assert err.error == "service_unavailable"
+            assert "secret-pw" not in ready_fail.text
+            assert "db.example.local" not in ready_fail.text
+            assert "postgresql://" not in ready_fail.text
+
+            # Persistence configured but repository unavailable -> 503
+            test_app.state.repository = None
+            assert client.get("/health/ready").status_code == 503
+            assert client.get("/health/live").status_code == 200
+        finally:
+            get_settings.cache_clear()
